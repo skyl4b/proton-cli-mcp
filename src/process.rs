@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::catalog::{self, Access, FlagType, Policy};
 
@@ -25,6 +25,7 @@ pub struct Settings {
     profile: String,
     timeout: Duration,
     execution_slot: Arc<Semaphore>,
+    stopping: watch::Sender<bool>,
 }
 
 impl Settings {
@@ -37,8 +38,18 @@ impl Settings {
             return Err("PROTON_MCP_BIN must be an absolute path to a Proton CLI executable.");
         }
         let profile = setting("PROTON_MCP_PROFILE", "default")?;
-        if profile.is_empty() || profile.contains('\0') {
-            return Err("PROTON_MCP_PROFILE must be a Proton CLI profile name.");
+        if profile.len() > 64
+            || !profile
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !profile
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(
+                "PROTON_MCP_PROFILE must start with a letter or digit and use up to 64 letters, digits, dots, underscores or hyphens.",
+            );
         }
         let timeout = setting("PROTON_MCP_TIMEOUT_SECONDS", "60")?
             .parse::<u64>()
@@ -61,7 +72,14 @@ impl Settings {
             profile,
             timeout: Duration::from_secs(timeout),
             execution_slot: Arc::new(Semaphore::new(1)),
+            stopping: watch::Sender::new(false),
         })
+    }
+
+    pub async fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        // A worker releases its permit only after it has reaped the CLI.
+        let _permit = self.execution_slot.acquire().await;
     }
 }
 
@@ -114,6 +132,7 @@ pub struct Invocation {
     stdin: Option<Vec<u8>>,
     format: Format,
     timeout: Duration,
+    stopping: watch::Receiver<bool>,
 }
 
 impl Settings {
@@ -185,6 +204,15 @@ impl Settings {
             return Err("Arguments exceed the allowed size or contain a NUL character.");
         }
 
+        if *self.stopping.borrow() {
+            return Err("The Proton MCP server is shutting down.");
+        }
+        let permit = self
+            .execution_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "A Proton CLI call is already running. Wait for it to finish.")?;
+
         let mut command = Command::new(&self.binary);
         command.args(argv).env_clear();
         for name in [
@@ -213,17 +241,15 @@ impl Settings {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let permit = self
-            .execution_slot
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "A Proton CLI call is already running. Wait for it to finish.")?;
+        #[cfg(unix)]
+        command.process_group(0);
         Ok(Invocation {
             _permit: permit,
             command,
             stdin,
             format: run.format,
             timeout: self.timeout,
+            stopping: self.stopping.subscribe(),
         })
     }
 }
@@ -294,10 +320,17 @@ async fn collect(child: &mut Child, input: Option<Vec<u8>>) -> io::Result<(ExitS
     Ok((child.wait().await?, bytes))
 }
 
-pub async fn execute(mut invocation: Invocation, mut cancel: oneshot::Receiver<()>) -> Value {
+pub async fn execute(
+    mut invocation: Invocation,
+    mut cancel: Option<oneshot::Receiver<()>>,
+) -> Value {
     const CANCELLED: &str =
         "Proton CLI execution was cancelled. Check state before retrying a change.";
-    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if *invocation.stopping.borrow()
+        || cancel.as_mut().is_some_and(|cancel| {
+            !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        })
+    {
         return tool_error(CANCELLED);
     }
     let Ok(mut child) = invocation.command.spawn() else {
@@ -305,7 +338,8 @@ pub async fn execute(mut invocation: Invocation, mut cancel: oneshot::Receiver<(
     };
     let result = tokio::select! {
         biased;
-        _ = &mut cancel => None,
+        _ = invocation.stopping.wait_for(|stopping| *stopping) => None,
+        _ = wait_for_cancellation(cancel) => None,
         result = tokio::time::timeout(invocation.timeout, collect(&mut child, invocation.stdin)) => Some(result),
     };
     match result {
@@ -313,7 +347,7 @@ pub async fn execute(mut invocation: Invocation, mut cancel: oneshot::Receiver<(
         Some(Ok(Ok((status, _)))) => tool_error(&exit_message(status)),
         other => {
             // Wait for termination before allowing another operation on this profile.
-            let _ = child.kill().await;
+            terminate(&mut child).await;
             let message = match other {
                 None => CANCELLED,
                 Some(Err(_)) => "Proton CLI timed out. Check state before retrying a change.",
@@ -327,6 +361,28 @@ pub async fn execute(mut invocation: Invocation, mut cancel: oneshot::Receiver<(
             tool_error(message)
         }
     }
+}
+
+async fn wait_for_cancellation(cancel: Option<oneshot::Receiver<()>>) {
+    match cancel {
+        Some(cancel) => {
+            let _ = cancel.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(group) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: spawn assigned this unreaped child a new group with its own PID.
+        // Signal the group before waiting so helpers cannot hold our pipes open.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 fn exit_message(status: ExitStatus) -> String {

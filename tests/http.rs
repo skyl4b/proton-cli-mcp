@@ -6,6 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -20,30 +21,39 @@ struct Server {
 }
 
 impl Server {
-    fn start() -> Self {
-        let home = std::env::temp_dir().join(format!("proton-mcp-http-{}", std::process::id()));
+    fn start(bind: &str, published_host: Option<&str>) -> Self {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let home =
+            std::env::temp_dir().join(format!("proton-mcp-http-{}-{sequence}", std::process::id()));
         fs::create_dir(&home).unwrap();
         let cli = home.join("proton");
         let shell = option_env!("PROTON_MCP_TEST_SHELL").unwrap_or("/bin/sh");
         let sleep = option_env!("PROTON_MCP_TEST_SLEEP").unwrap_or("/bin/sleep");
         fs::write(&cli, format!("#!{shell}\n[ -z \"$PROTON_MCP_HTTP_TOKEN\" ] || exit 7\ncase \" $* \" in *' --keyword=slow '*) printf ready > \"$HOME/running\"; exec '{sleep}' 3;; esac\nprintf '{{\"fake\":true}}\\n'\n")).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut child = Command::new(BINARY)
-            .args(["--http", "127.0.0.1:0"])
+        let mut command = Command::new(BINARY);
+        command
+            .args(["--http", bind])
             .env_clear()
             .env("HOME", &home)
             .env("PROTON_MCP_BIN", cli)
             .env("PROTON_MCP_HTTP_TOKEN", TOKEN)
             .env("PROTON_MCP_TIMEOUT_SECONDS", "1")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        if let Some(host) = published_host {
+            command.env("PROTON_MCP_HTTP_HOST", host);
+        }
+        let mut child = command.spawn().unwrap();
         let mut startup = String::new();
         BufReader::new(child.stderr.take().unwrap())
             .read_line(&mut startup)
             .unwrap();
         let (_, url) = startup.trim_end().split_once("http://").expect(&startup);
-        let address = url.strip_suffix("/mcp").unwrap().parse().unwrap();
+        let mut address: SocketAddr = url.strip_suffix("/mcp").unwrap().parse().unwrap();
+        if address.ip().is_unspecified() {
+            address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
         Self {
             child,
             address,
@@ -68,6 +78,21 @@ impl Server {
         let status = response.split_whitespace().nth(1).unwrap().parse().unwrap();
         (status, response)
     }
+}
+
+#[test]
+fn bridge_listener_uses_the_explicit_published_loopback_authority() {
+    let host = "127.0.0.1:8750";
+    let server = Server::start("0.0.0.0:0", Some(host));
+    let headers = format!("Authorization: Bearer {TOKEN}\r\nOrigin: http://{host}\r\n");
+    let ping = r#"{"jsonrpc":"2.0","method":"ping","id":10}"#;
+    assert_eq!(server.request("POST", host, &headers, ping).0, 200);
+    let foreign_origin = headers.replace("Origin: http://", "Origin: https://");
+    assert_eq!(server.request("POST", host, &foreign_origin, ping).0, 403);
+    assert_eq!(
+        server.request("POST", "localhost:8750", &headers, ping).0,
+        403
+    );
 }
 
 impl Drop for Server {
@@ -102,7 +127,7 @@ fn http_requires_token_and_loopback_listener() {
 
 #[test]
 fn both_protocol_eras_share_proton_policy_over_http() {
-    let server = Server::start();
+    let server = Server::start("127.0.0.1:0", None);
     let host = server.address.to_string();
     let auth = format!("Authorization: Bearer {TOKEN}\r\n");
     let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}}}).to_string();
@@ -129,6 +154,21 @@ fn both_protocol_eras_share_proton_policy_over_http() {
         "2025-11-25"
     );
     assert!(!response.contains("mcp-session-id"));
+    let older = initialize.replace("2025-11-25", "2024-11-05");
+    let (status, response) = server.request("POST", &host, &auth, &older);
+    assert_eq!(status, 200);
+    assert_eq!(
+        parse_response(&response)["result"]["protocolVersion"],
+        "2025-11-25"
+    );
+    let (status, response) = server.request(
+        "POST",
+        &host,
+        &format!("{auth}Mcp-Method: ping\r\n"),
+        &initialize,
+    );
+    assert_eq!(status, 400);
+    assert_eq!(parse_response(&response)["error"]["code"], -32020);
     assert_eq!(server.request("GET", &host, &auth, "").0, 405);
     let notification = json!({"jsonrpc":"2.0", "method":"notifications/initialized"}).to_string();
     let (status, response) = server.request("POST", &host, &auth, &notification);

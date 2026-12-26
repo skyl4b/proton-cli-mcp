@@ -35,7 +35,7 @@ PROTON_MCP_DEFAULT_READS=0 PROTON_MCP_ALLOW='mail messages list, version' \
   ./result/bin/proton-cli-mcp --http
 ```
 
-The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback socket address after `--http`. The listener requires `Authorization: Bearer <token>` and validates `Host` and any `Origin` header against its local address. It returns JSON over Streamable HTTP and supports MCP `2026-07-28` discovery and legacy initialization through `2025-11-25`. HTTP calls run to completion or the server timeout if the client disconnects.
+The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback socket address after `--http`. The listener requires `Authorization: Bearer <token>` and validates `Host` and any `Origin` header against the configured loopback address. It returns JSON over Streamable HTTP and supports MCP `2026-07-28` discovery and legacy initialization through `2025-11-25`. HTTP calls run to completion or the server timeout if the client disconnects.
 
 When you want to connect ChatGPT, create a [Secure MCP Tunnel](https://platform.openai.com/settings/organization/tunnels), associate it with your intended ChatGPT workspace, and install `tunnel-client`. Run these commands on the same machine as the MCP server, with the tunnel ID in `CONTROL_PLANE_TUNNEL_ID` and its restricted runtime key in `CONTROL_PLANE_API_KEY`. [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 
@@ -49,6 +49,40 @@ tunnel-client run
 ```
 
 In [ChatGPT Plugins](https://chatgpt.com/plugins), choose **Add custom MCP server**, select **Tunnel**, then choose the tunnel or enter its ID. Select the option for no additional ChatGPT authentication. The tunnel client supplies the bearer token on its local connection to Proton MCP. Keep the tunnel limited to people who are authorized to use the configured Proton profile. [OpenAI plugin connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+
+## Run in a container
+
+On Linux, build the archive and load it with Podman or Docker. The image includes the server, Proton CLI, CA certificates, and timezone data. It runs as UID and GID `10001`.
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' build 'path:.#container' --out-link result-container
+podman load -i result-container
+podman volume create proton-mcp-state
+```
+
+Sign in once using the same named volume you will mount on the server. The volume holds the Proton session and profile data. For a named Proton profile, pass `--profile=work` before `account login` and set `PROTON_MCP_PROFILE=work` on the server container.
+
+```sh
+podman run --rm -it -v proton-mcp-state:/var/lib/proton \
+  --entrypoint /bin/proton proton-cli-mcp:0.1.0 account login
+```
+
+Export `PROTON_MCP_HTTP_TOKEN` as described above and start the server. The host tunnel client can use `http://127.0.0.1:8750/mcp` with this port mapping. Pass additional `-e` options for any command policy you want to configure.
+
+```sh
+podman run --rm --name proton-cli-mcp \
+  -p 127.0.0.1:8750:8750 -v proton-mcp-state:/var/lib/proton \
+  -e PROTON_MCP_HTTP_TOKEN --cap-drop=ALL --security-opt=no-new-privileges \
+  proton-cli-mcp:0.1.0
+```
+
+For a different host port, update both the published port and `PROTON_MCP_HTTP_HOST`. For example, use `-p 127.0.0.1:9000:8750 -e PROTON_MCP_HTTP_HOST=127.0.0.1:9000`. Keep the host mapping on loopback. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+To use the image with a stdio MCP client, run it with `-i` and pass `--stdio` after the image name. Mount the same named volume and omit the TTY flag so stdout carries only protocol messages.
+
+```sh
+podman run --rm -i -v proton-mcp-state:/var/lib/proton proton-cli-mcp:0.1.0 --stdio
+```
 
 ## Tools
 
@@ -84,7 +118,7 @@ These launch variables expose calendar event reads and creation.
 
 | Launch variable | Behavior |
 | --- | --- |
-| `PROTON_MCP_PROFILE` | Proton CLI profile. Defaults to `default`. |
+| `PROTON_MCP_PROFILE` | Proton CLI profile. Defaults to `default`. Start with a letter or digit and use up to 64 letters, digits, dots, underscores, or hyphens. |
 | `PROTON_MCP_DEFAULT_READS` | `1` enables the built-in read set. Set `0` to require opt-in for every command. |
 | `PROTON_MCP_ALLOW` | Comma-separated canonical commands without the `proton` prefix. Grants the command's local options and stdin access. |
 | `PROTON_MCP_APPROVE` | Comma-separated subset of `PROTON_MCP_ALLOW` whose calls receive upstream `--yes`. Proton CLI still enforces explicit denies. Leave unset to preserve interactive confirmation requirements. |
@@ -93,7 +127,9 @@ These launch variables expose calendar event reads and creation.
 
 An opted-in command that supports upstream previews can use `dry_run: true` with JSON or YAML output. Opted-in commands that read standard input take either `stdin` or `stdin_base64`. File-capable commands run with the launcher user's filesystem permissions. Enable them only for clients you trust. Tool results can include decrypted account data and become visible to the client and its model provider.
 
-The server uses direct process arguments and strips the child environment down to OS paths, timezone and trust-store settings, and the operator's `PROTON_CONFIRM` policy. It reserves the account profile, endpoint, confirmation, and logging flags at the server boundary. Upstream stderr stays out of MCP responses. The server runs one CLI call at a time with cancellation, a 256 KiB request limit, and a 1 MiB CLI output limit. After a timeout or cancellation during a change, check Proton state before retrying. [Proton CLI output and exit codes](https://github.com/roman-16/proton-cli/blob/v5.10.1/docs/using/output.md)
+The server uses direct process arguments and strips the child environment down to OS paths, timezone and trust-store settings, and the operator's `PROTON_CONFIRM` policy. It reserves the account profile, endpoint, confirmation, and logging flags at the server boundary. Opted-in account commands such as `account logout --all` can affect other profiles by design. Upstream stderr stays out of MCP responses. [Proton CLI account commands](https://github.com/roman-16/proton-cli/blob/v5.10.1/docs/account/account.md)
+
+The server runs one CLI call at a time and enforces a 256 KiB request limit and a 1 MiB CLI output limit. A server shutdown, CLI timeout, or stdio cancellation stops the active CLI and its process group on Unix. After an interrupted change, check Proton state before retrying. [Proton CLI output and exit codes](https://github.com/roman-16/proton-cli/blob/v5.10.1/docs/using/output.md)
 
 ## Develop
 
@@ -103,6 +139,6 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Run `nix --extra-experimental-features 'nix-command flakes' flake check path:.` to build and test through the Nix package. The flake targets x86-64 Linux, ARM64 Linux, and Apple Silicon macOS.
+Run `nix --extra-experimental-features 'nix-command flakes' flake check path:.` to build and test the package and verify the generated catalog against the pinned upstream source. The flake targets x86-64 Linux, ARM64 Linux, and Apple Silicon macOS.
 
 To regenerate the catalog from an upstream v5.10.1 checkout, run `python3 scripts/generate_catalog.py /path/to/proton-cli data/commands.json`. When upgrading the pin, review the default reads and terminal-only entries against the updated commands. The generated catalog includes [upstream MIT-licensed metadata](data/LICENSE.proton-cli).

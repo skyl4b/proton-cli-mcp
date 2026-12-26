@@ -112,6 +112,11 @@ const FAKE_CLI: &str = r#"
 case " $* " in
   *' --keyword=fail '*) printf 'private diagnostic\n' >&2; exit 2 ;;
   *' --keyword=slow '*) exec '@sleep@' 3 ;;
+  *' --keyword=shutdown '*)
+    ('@sleep@' 2; printf 'finished\n' > "$HOME/helper-finished") &
+    printf 'started\n' > "$HOME/cli-started"
+    wait
+    ;;
   *' --keyword=large '*)
     n=0
     while [ "$n" -lt 1025 ]; do printf '%1024s' ''; n=$((n + 1)); done
@@ -121,6 +126,62 @@ case " $* " in
   *) printf '{"fake":true}\n' ;;
 esac
 "#;
+
+#[test]
+fn stdio_rejects_non_request_json_and_stays_usable() {
+    let mut client = Client::new(&[]);
+    client.initialize();
+    for (input, code) in [
+        (r#"["2.0","ping",40,{}]"#, -32600),
+        (
+            r#"{"jsonrpc":"2.0","id":40,"method":"ping","method":"ping"}"#,
+            -32600,
+        ),
+        (r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"2.0","method":null,size}"#, -32700),
+    ] {
+        writeln!(client.input.as_mut().unwrap(), "{input}").unwrap();
+        let response = client.receive();
+        assert_eq!(response["error"]["code"], code);
+        assert!(response["id"].is_null());
+    }
+    client.request(41, "ping", json!(null));
+    let response = client.receive();
+    assert_eq!(response["id"], 41);
+    assert_eq!(response["error"]["code"], -32602);
+    client.request(42, "ping", json!({}));
+    assert_eq!(client.receive()["result"], json!({}));
+}
+
+#[test]
+fn sigterm_reaps_active_cli_and_stops_its_helper() {
+    let mut client = Client::new(&[]);
+    client.initialize();
+    client.call(
+        2,
+        "proton_run",
+        json!({"command":"contacts list", "options":{"keyword":"shutdown"}}),
+    );
+    let starts_before = std::time::Instant::now() + Duration::from_secs(3);
+    while !client.directory.join("cli-started").exists() {
+        assert!(
+            std::time::Instant::now() < starts_before,
+            "CLI did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let pid = libc::pid_t::try_from(client.child.id()).unwrap();
+    // SAFETY: this PID belongs to the server subprocess owned by the fixture.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert!(matches!(
+        client.output.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(client.child.wait().unwrap().success());
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(!client.directory.join("helper-finished").exists());
+}
 
 #[test]
 fn catalog_and_policy_are_enforced_over_stdio() {

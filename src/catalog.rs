@@ -204,7 +204,8 @@ impl Policy {
             return Err("Catalog limit must be between 1 and 100.");
         }
         let prefix = query.prefix.trim();
-        let words = query.query.to_lowercase();
+        let query_text = query.query.to_lowercase();
+        let words: BTreeSet<_> = query_text.split_whitespace().collect();
         let mut total = 0;
         let mut commands = Vec::new();
         for entry in ENTRIES.iter() {
@@ -216,11 +217,17 @@ impl Policy {
                         .name
                         .strip_prefix(prefix)
                         .is_some_and(|tail| tail.starts_with(' ')))
-                || !words.split_whitespace().all(|word| {
-                    entry.name.contains(word) || entry.summary.to_lowercase().contains(word)
-                })
             {
                 continue;
+            }
+            if !words.is_empty() {
+                let summary = entry.summary.to_lowercase();
+                if !words
+                    .iter()
+                    .all(|word| entry.name.contains(word) || summary.contains(word))
+                {
+                    continue;
+                }
             }
             if total >= query.offset && commands.len() < query.limit {
                 commands.push(json!({

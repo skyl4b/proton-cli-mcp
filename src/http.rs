@@ -14,14 +14,15 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::{process::Settings, server};
+use crate::process::Settings;
+use crate::server::{self, HttpProtocol, Request as RpcRequest};
 
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8750";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 32;
 
 struct State {
-    settings: Settings,
+    settings: Arc<Settings>,
     token: String,
     host: String,
     origin: String,
@@ -29,10 +30,8 @@ struct State {
 
 type Reply = Response<Full<Bytes>>;
 
-pub async fn serve(settings: Settings, address: SocketAddr) -> Result<(), &'static str> {
-    if !address.ip().is_loopback() {
-        return Err("The HTTP listener requires a loopback IP address.");
-    }
+pub async fn serve(settings: Arc<Settings>, address: SocketAddr) -> Result<(), &'static str> {
+    let published_host = published_host(address)?;
     let token = std::env::var("PROTON_MCP_HTTP_TOKEN")
         .ok()
         .filter(|token| {
@@ -43,10 +42,10 @@ pub async fn serve(settings: Settings, address: SocketAddr) -> Result<(), &'stat
     let listener = TcpListener::bind(address)
         .await
         .map_err(|_| "Could not bind the MCP HTTP listener.")?;
-    let host = listener
+    let bound = listener
         .local_addr()
-        .map_err(|_| "Could not read the MCP HTTP address.")?
-        .to_string();
+        .map_err(|_| "Could not read the MCP HTTP address.")?;
+    let host = published_host.unwrap_or(bound).to_string();
     let origin = format!("http://{host}");
     let state = Arc::new(State {
         settings,
@@ -55,15 +54,13 @@ pub async fn serve(settings: Settings, address: SocketAddr) -> Result<(), &'stat
         origin,
     });
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let shutdown = shutdown_signal()?;
-    tokio::pin!(shutdown);
-    eprintln!("proton-cli-mcp listening at {}/mcp", state.origin);
+    eprintln!("proton-cli-mcp listening at http://{bound}/mcp");
 
     loop {
-        let (stream, _) = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            result = listener.accept() => result.map_err(|_| "The MCP HTTP listener could not accept a connection.")?,
-        };
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|_| "The MCP HTTP listener could not accept a connection.")?;
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
@@ -84,24 +81,27 @@ pub async fn serve(settings: Settings, address: SocketAddr) -> Result<(), &'stat
     }
 }
 
-fn shutdown_signal() -> Result<impl Future<Output = ()>, &'static str> {
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| "Could not register the HTTP shutdown signal.")?;
-    Ok(async move {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-    })
+fn published_host(bind: SocketAddr) -> Result<Option<SocketAddr>, &'static str> {
+    const INVALID_HOST: &str =
+        "PROTON_MCP_HTTP_HOST must be a loopback IP address and nonzero port.";
+    match std::env::var("PROTON_MCP_HTTP_HOST") {
+        Ok(host) => host
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|host| host.ip().is_loopback() && host.port() != 0)
+            .map(Some)
+            .ok_or(INVALID_HOST),
+        Err(std::env::VarError::NotPresent) if bind.ip().is_loopback() => Ok(None),
+        Err(std::env::VarError::NotPresent) => Err(
+            "A non-loopback HTTP listener requires PROTON_MCP_HTTP_HOST to specify the published loopback address.",
+        ),
+        Err(std::env::VarError::NotUnicode(_)) => Err(INVALID_HOST),
+    }
 }
 
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     let headers = request.headers();
-    // Use the actual listener authority. Forwarded host and origin headers are untrusted.
+    // Use the configured authority. Ignore forwarded host and origin headers.
     if !only_header(headers, header::HOST).is_some_and(|host| host == state.host.as_bytes())
         || (headers.contains_key(header::ORIGIN)
             && !only_header(headers, header::ORIGIN)
@@ -157,15 +157,24 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
         Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
         Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
     };
-    let message = match serde_json::from_slice(&bytes) {
+    let message = match RpcRequest::parse(&bytes) {
         Ok(message) => message,
-        Err(_) => return json_reply(StatusCode::BAD_REQUEST, server::parse_error()),
-    };
-    let modern = match validate_protocol(&parts.headers, &message) {
-        Ok(modern) => modern,
         Err(error) => return json_reply(StatusCode::BAD_REQUEST, error),
     };
-    match server::stateless(&state.settings, message, modern).await {
+    let protocol = match validate_protocol(&parts.headers, &message) {
+        Ok(protocol) => protocol,
+        Err(error) => return json_reply(StatusCode::BAD_REQUEST, error),
+    };
+    let modern = protocol == HttpProtocol::Modern;
+    if message.id.is_none()
+        && message
+            .params
+            .as_ref()
+            .is_some_and(|params| !params.is_object())
+    {
+        return empty(StatusCode::BAD_REQUEST);
+    }
+    match server::stateless(&state.settings, message, protocol).await {
         Some(message) => {
             let status = match message["error"]["code"].as_i64() {
                 Some(-32600) => StatusCode::BAD_REQUEST,
@@ -179,68 +188,82 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     }
 }
 
-fn validate_protocol(headers: &HeaderMap, message: &Value) -> Result<bool, Value> {
+fn validate_protocol(headers: &HeaderMap, message: &RpcRequest) -> Result<HttpProtocol, Value> {
     let version_header = HeaderName::from_static("mcp-protocol-version");
-    let version = only_header(headers, version_header.clone())
-        .and_then(|value| std::str::from_utf8(value).ok());
-    let meta = &message["params"]["_meta"];
-    let body_version = &meta["io.modelcontextprotocol/protocolVersion"];
-    if !headers.contains_key(version_header) && body_version.is_null() {
-        return Ok(false);
-    }
-
-    let id = message
-        .get("id")
-        .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mismatch = || {
-        server::rpc_error(
-            id.clone(),
-            -32020,
-            "MCP headers must match the request metadata.",
-        )
+    let method_header = HeaderName::from_static("mcp-method");
+    let name_header = HeaderName::from_static("mcp-name");
+    let meta = message
+        .params
+        .as_ref()
+        .and_then(|params| params.get("_meta"));
+    let body_version = meta.and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"));
+    let id = || message.id.clone().unwrap_or(Value::Null);
+    let mismatch =
+        || server::rpc_error(id(), -32020, "MCP headers must match the request metadata.");
+    let version = if headers.contains_key(&version_header) {
+        let version = only_header(headers, version_header)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .ok_or_else(mismatch)?;
+        if !server::HTTP_VERSIONS.contains(&version) {
+            let mut error = server::rpc_error(id(), -32022, "Unsupported protocol version.");
+            error["error"]["data"] =
+                json!({"supported": server::HTTP_VERSIONS, "requested": version});
+            return Err(error);
+        }
+        Some(version)
+    } else {
+        None
     };
-    let version = version.ok_or_else(mismatch)?;
-    if !server::HTTP_VERSIONS.contains(&version) {
-        let mut error = server::rpc_error(id, -32022, "Unsupported protocol version.");
-        error["error"]["data"] = json!({"supported": server::HTTP_VERSIONS, "requested": version});
-        return Err(error);
+    let modern = version == Some(server::MODERN_VERSION);
+    if (modern || headers.contains_key(&method_header))
+        && only_header(headers, method_header) != Some(message.method.as_bytes())
+    {
+        return Err(mismatch());
     }
-    if version != server::MODERN_VERSION && body_version.is_null() {
-        return Ok(false);
+    let name_key = match message.method.as_str() {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
+    };
+    if headers.contains_key(&name_header) || (modern && name_key.is_some()) {
+        let name = name_key.and_then(|key| message.params.as_ref()?.get(key)?.as_str());
+        let header = only_header(headers, name_header);
+        if !matches_mcp_name(header, name) {
+            return Err(mismatch());
+        }
     }
-    let Some(body_version) = body_version.as_str() else {
+    if !modern {
+        return if body_version.is_some() {
+            Err(mismatch())
+        } else {
+            Ok(HttpProtocol::Legacy)
+        };
+    }
+    let Some(body_version) = body_version.and_then(Value::as_str) else {
         return Err(server::rpc_error(
-            id,
+            id(),
             -32602,
             "MCP request metadata requires a protocol version.",
         ));
     };
-    let method = message["method"].as_str();
-    if version != server::MODERN_VERSION
-        || body_version != version
-        || only_header(headers, HeaderName::from_static("mcp-method")) != method.map(str::as_bytes)
-        || method.is_none()
-        || (method == Some("tools/call") && !matches_mcp_name(headers, &message["params"]["name"]))
-    {
+    if body_version != server::MODERN_VERSION {
         return Err(mismatch());
     }
-    if !meta["io.modelcontextprotocol/clientCapabilities"].is_object() {
+    if !meta
+        .and_then(|meta| meta.get("io.modelcontextprotocol/clientCapabilities"))
+        .is_some_and(Value::is_object)
+    {
         return Err(server::rpc_error(
-            id,
+            id(),
             -32602,
             "MCP request metadata requires client capabilities.",
         ));
     }
-    Ok(true)
+    Ok(HttpProtocol::Modern)
 }
 
-fn matches_mcp_name(headers: &HeaderMap, name: &Value) -> bool {
-    let (Some(name), Some(value)) = (
-        name.as_str(),
-        only_header(headers, HeaderName::from_static("mcp-name")),
-    ) else {
+fn matches_mcp_name(header: Option<&[u8]>, name: Option<&str>) -> bool {
+    let (Some(value), Some(name)) = (header, name) else {
         return false;
     };
     if let Some(encoded) = value

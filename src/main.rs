@@ -4,13 +4,15 @@ mod process;
 mod server;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
-const USAGE: &str = "Usage: proton-cli-mcp [--http [LOOPBACK_IP:PORT] | --version]";
+const USAGE: &str = "Usage: proton-cli-mcp [--stdio | --http [IP:PORT] | --version]";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let address = match arguments.as_slice() {
         [] => None,
+        [flag] if flag == "--stdio" => None,
         [flag] if flag == "--version" => {
             println!("proton-cli-mcp {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -42,12 +44,22 @@ fn main() -> ExitCode {
             .enable_all()
             .build()
             .map_err(|_| "Could not start the MCP runtime.")?;
-        let result = match address {
-            Some(address) => runtime.block_on(http::serve(settings, address)),
-            None => runtime
-                .block_on(server::serve(settings))
-                .map_err(|_| "MCP stdio connection closed with an I/O error."),
-        };
+        let settings = Arc::new(settings);
+        let result = runtime.block_on(async {
+            let shutdown = shutdown_signal()?;
+            let result = tokio::select! {
+                _ = shutdown => Ok(()),
+                result = async {
+                    match address {
+                        Some(address) => http::serve(settings.clone(), address).await,
+                        None => server::serve(&settings).await
+                            .map_err(|_| "MCP stdio connection closed with an I/O error."),
+                    }
+                } => result,
+            };
+            settings.shutdown().await;
+            result
+        });
         runtime.shutdown_timeout(std::time::Duration::from_millis(100));
         result
     });
@@ -58,4 +70,19 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn shutdown_signal() -> Result<impl Future<Output = ()>, &'static str> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "Could not register the shutdown signal.")?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }

@@ -60,6 +60,12 @@
             }
           );
         }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          container = import ./nix/container.nix {
+            inherit pkgs proton;
+            server = self.packages.${system}.default;
+          };
+        }
       );
 
       devShells = forSystems (
@@ -85,9 +91,19 @@
         }
       );
 
-      checks = forSystems (system: {
-        package = self.packages.${system}.default;
-      });
+      checks = forSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          package = self.packages.${system}.default;
+          catalog = pkgs.runCommand "proton-cli-mcp-catalog" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            python3 ${./scripts/generate_catalog.py} ${proton-cli} "$out"
+            cmp ${./data/commands.json} "$out"
+          '';
+        }
+      );
       formatter = forSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };
 }
