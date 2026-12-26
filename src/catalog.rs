@@ -1,0 +1,279 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const UPSTREAM_VERSION: &str = "5.10.1";
+
+// Keep this list explicit. Some upstream `get` commands have side effects
+// (for example, reading mail can record an invitation response in Calendar).
+const DEFAULT_READS: &[&str] = &[
+    "account get",
+    "calendar events get",
+    "calendar events list",
+    "calendar reminders list",
+    "calendar settings calendars get",
+    "calendar settings calendars list",
+    "contacts emails list",
+    "contacts get",
+    "contacts groups get",
+    "contacts groups list",
+    "contacts list",
+    "drive computers list",
+    "drive items get",
+    "drive items list",
+    "drive photos albums list",
+    "drive photos list",
+    "drive trash list",
+    "mail conversations attachments list",
+    "mail conversations count",
+    "mail conversations list",
+    "mail drafts list",
+    "mail messages attachments list",
+    "mail messages count",
+    "mail messages list",
+    "mail settings folders list",
+    "mail settings labels list",
+    "meet meetings list",
+    "meet rooms list",
+    "version",
+];
+
+const TERMINAL_ONLY: &[&str] = &[
+    "account login",
+    "account sessions create",
+    "account settings emergency-access access",
+    "api",
+    "calendar reminders watch",
+    "completion",
+    "drive sync watch",
+    "index watch",
+    "mail messages watch",
+    "report",
+    "skill",
+    "uninstall",
+    "update",
+];
+
+#[derive(Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub summary: String,
+    pub usage: String,
+    pub options: BTreeMap<String, Flag>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FlagType {
+    Bool,
+    Int,
+    String,
+    StringArray,
+    StringSlice,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Flag {
+    #[serde(rename = "type")]
+    pub kind: FlagType,
+    pub description: String,
+}
+
+static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/commands.json")).expect("valid embedded catalog")
+});
+
+pub fn entry(name: &str) -> Option<&'static Entry> {
+    let index = ENTRIES
+        .binary_search_by_key(&name, |entry| entry.name.as_str())
+        .ok()?;
+    ENTRIES.get(index)
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    DefaultRead,
+    Allowed,
+    OptInRequired,
+    TerminalOnly,
+}
+
+impl Access {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::DefaultRead | Self::Allowed)
+    }
+}
+
+pub struct Policy {
+    default_reads: bool,
+    allowed: BTreeSet<String>,
+    approved: BTreeSet<String>,
+}
+
+impl Policy {
+    pub fn new(default_reads: bool, allow: &str, approve: &str) -> Result<Self, &'static str> {
+        let allowed = names(
+            allow,
+            "PROTON_MCP_ALLOW contains an unknown or terminal-only command.",
+        )?;
+        let approved = names(
+            approve,
+            "PROTON_MCP_APPROVE contains an unknown or terminal-only command.",
+        )?;
+        if !approved.is_subset(&allowed) {
+            return Err("PROTON_MCP_APPROVE requires the same commands in PROTON_MCP_ALLOW.");
+        }
+        Ok(Self {
+            default_reads,
+            allowed,
+            approved,
+        })
+    }
+
+    pub fn access(&self, entry: &Entry) -> Access {
+        if TERMINAL_ONLY.contains(&entry.name.as_str()) {
+            Access::TerminalOnly
+        } else if self.allowed.contains(&entry.name) {
+            Access::Allowed
+        } else if self.default_reads && DEFAULT_READS.contains(&entry.name.as_str()) {
+            Access::DefaultRead
+        } else {
+            Access::OptInRequired
+        }
+    }
+
+    pub fn approved(&self, entry: &Entry) -> bool {
+        self.approved.contains(&entry.name)
+    }
+
+    pub fn can_only_read(&self) -> bool {
+        self.allowed
+            .iter()
+            .all(|name| DEFAULT_READS.contains(&name.as_str()))
+    }
+
+    pub fn option(&self, entry: &Entry, flag: &str) -> Option<FlagType> {
+        if self.access(entry) == Access::DefaultRead
+            && matches!(flag, "link" | "link-password-file")
+        {
+            return None;
+        }
+        match flag {
+            "zone" | "upload-limit" | "download-limit" => Some(FlagType::String),
+            // Never let a request change server policy, profile, endpoint, or diagnostics.
+            "api-url" | "config" | "confirm" | "dry-run" | "force-color" | "full-ids" | "help"
+            | "log-level" | "no-color" | "no-input" | "no-log" | "output" | "profile" | "quiet"
+            | "verified" | "version" | "yes" => None,
+            _ => entry.options.get(flag).map(|flag| flag.kind),
+        }
+    }
+
+    pub fn describe(&self, entry: &Entry) -> Value {
+        let access = self.access(entry);
+        let options: BTreeMap<_, _> = entry
+            .options
+            .iter()
+            .map(|(name, flag)| {
+                (
+                    name,
+                    json!({
+                        "type": flag.kind,
+                        "description": flag.description,
+                        "enabled": access.enabled() && self.option(entry, name).is_some(),
+                    }),
+                )
+            })
+            .collect();
+        json!({
+            "command": entry.name,
+            "summary": entry.summary,
+            "usage": entry.usage,
+            "access": access,
+            "local_options": options,
+            "global_string_options": if access.enabled() { &GLOBAL_OPTIONS[..] } else { &[] },
+            "stdin_allowed": access == Access::Allowed,
+            "upstream_confirmation_preapproved": self.approved(entry),
+        })
+    }
+
+    pub fn search(&self, query: &Search) -> Result<Value, &'static str> {
+        if !(1..=100).contains(&query.limit) {
+            return Err("Catalog limit must be between 1 and 100.");
+        }
+        let prefix = query.prefix.trim();
+        let words = query.query.to_lowercase();
+        let mut total = 0;
+        let mut commands = Vec::new();
+        for entry in ENTRIES.iter() {
+            let access = self.access(entry);
+            if (query.enabled_only && !access.enabled())
+                || (!prefix.is_empty()
+                    && entry.name != prefix
+                    && !entry
+                        .name
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.starts_with(' ')))
+                || !words.split_whitespace().all(|word| {
+                    entry.name.contains(word) || entry.summary.to_lowercase().contains(word)
+                })
+            {
+                continue;
+            }
+            if total >= query.offset && commands.len() < query.limit {
+                commands.push(json!({
+                    "command": entry.name,
+                    "summary": entry.summary,
+                    "access": access,
+                }));
+            }
+            total += 1;
+        }
+        let end = query.offset.saturating_add(commands.len());
+        Ok(json!({
+            "upstream_version": UPSTREAM_VERSION,
+            "commands": commands,
+            "total": total,
+            "next_offset": (end < total).then_some(end),
+        }))
+    }
+}
+
+const GLOBAL_OPTIONS: [&str; 3] = ["zone", "upload-limit", "download-limit"];
+
+fn names(list: &str, error: &'static str) -> Result<BTreeSet<String>, &'static str> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if entry(name).is_none() || TERMINAL_ONLY.contains(&name) {
+                return Err(error);
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default = "enabled_only")]
+    enabled_only: bool,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "limit")]
+    limit: usize,
+}
+
+fn enabled_only() -> bool {
+    true
+}
+fn limit() -> usize {
+    30
+}
