@@ -36,14 +36,16 @@ PROTON_MCP_DEFAULT_READS=0 PROTON_MCP_ALLOW='mail messages list, version' \
   nix run path:. -- --http
 ```
 
-The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback socket address after `--http`. The listener requires `Authorization: Bearer <token>` and validates `Host` and any `Origin` header against the configured loopback address. It returns JSON over Streamable HTTP and supports MCP `2026-07-28` discovery and legacy initialization through `2025-11-25`. HTTP calls run to completion or the server timeout if the client disconnects.
+The default endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different IP address and port after `--http`. For a non-loopback listener, set `PROTON_MCP_HTTP_HOST` to the DNS name or loopback IP address and port that clients use. The listener requires `Authorization: Bearer <token>`, an exact `Host` match, and an exact `http://<host>:<port>` match for any supplied `Origin`.
+
+The listener returns JSON over Streamable HTTP and supports MCP `2026-07-28` discovery and legacy initialization through `2025-11-25`. HTTP calls run to completion or the server timeout if the client disconnects.
 
 ## Run in a container
 
 Pull the public image from GitHub Container Registry with Podman or Docker. It supports Linux on x86-64 and ARM64, includes the server, Proton CLI, CA certificates, and timezone data, and runs as UID and GID `10001`. [Published image tags](https://github.com/skyl4b/proton-cli-mcp/pkgs/container/proton-cli-mcp)
 
 ```sh
-IMAGE=ghcr.io/skyl4b/proton-cli-mcp:0.1.0
+IMAGE=ghcr.io/skyl4b/proton-cli-mcp:0.1.1
 podman pull "$IMAGE"
 podman volume create proton-mcp-state
 ```
@@ -65,6 +67,8 @@ podman run --rm --name proton-cli-mcp \
 ```
 
 For a different host port, update both the published port and `PROTON_MCP_HTTP_HOST`. For example, use `-p 127.0.0.1:9000:8750 -e PROTON_MCP_HTTP_HOST=127.0.0.1:9000`. Keep the host mapping on loopback. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+For clients on a shared container network, set `PROTON_MCP_HTTP_HOST` to the container's DNS name and port. For example, use `-e PROTON_MCP_HTTP_HOST=proton-mcp:8750` and configure the client to connect to `http://proton-mcp:8750/mcp` with the bearer token.
 
 To use the image with a stdio MCP client, run it with `-i` and pass `--stdio` after the image name. Mount the same named volume and omit the TTY flag so stdout carries only protocol messages.
 

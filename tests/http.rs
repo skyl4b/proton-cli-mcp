@@ -95,6 +95,26 @@ fn bridge_listener_uses_the_explicit_published_loopback_authority() {
     );
 }
 
+#[test]
+fn bridge_listener_enforces_the_configured_dns_authority() {
+    let host = "proton-mcp:8750";
+    let server = Server::start("0.0.0.0:0", Some(host));
+    let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+    let origin = format!("Origin: http://{host}\r\n");
+    let headers = format!("{auth}{origin}");
+    let ping = r#"{"jsonrpc":"2.0","method":"ping","id":10}"#;
+    assert_eq!(server.request("POST", host, &auth, ping).0, 200);
+    assert_eq!(server.request("POST", host, &headers, ping).0, 200);
+    assert_eq!(server.request("POST", host, &origin, ping).0, 401);
+    let wrong_token = format!("Authorization: Bearer wrong-token\r\n{origin}");
+    assert_eq!(server.request("POST", host, &wrong_token, ping).0, 401);
+    for wrong_host in ["other-container:8750", "proton-mcp:8751", "PROTON-MCP:8750"] {
+        assert_eq!(server.request("POST", wrong_host, &headers, ping).0, 403);
+    }
+    let foreign_origin = format!("{auth}Origin: http://other-container:8750\r\n");
+    assert_eq!(server.request("POST", host, &foreign_origin, ping).0, 403);
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -108,10 +128,10 @@ fn parse_response(response: &str) -> Value {
 }
 
 #[test]
-fn http_requires_token_and_loopback_listener() {
+fn http_requires_a_token_and_explicit_host_for_non_loopback() {
     for (address, token, reason) in [
         ("127.0.0.1:0", "", "PROTON_MCP_HTTP_TOKEN"),
-        ("0.0.0.0:0", TOKEN, "loopback"),
+        ("0.0.0.0:0", TOKEN, "PROTON_MCP_HTTP_HOST"),
     ] {
         let result = Command::new(BINARY)
             .args(["--http", address])

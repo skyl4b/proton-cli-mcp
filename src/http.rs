@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,7 +46,7 @@ pub async fn serve(settings: Arc<Settings>, address: SocketAddr) -> Result<(), &
     let bound = listener
         .local_addr()
         .map_err(|_| "Could not read the MCP HTTP address.")?;
-    let host = published_host.unwrap_or(bound).to_string();
+    let host = published_host.unwrap_or_else(|| bound.to_string());
     let origin = format!("http://{host}");
     let state = Arc::new(State {
         settings,
@@ -81,22 +82,41 @@ pub async fn serve(settings: Arc<Settings>, address: SocketAddr) -> Result<(), &
     }
 }
 
-fn published_host(bind: SocketAddr) -> Result<Option<SocketAddr>, &'static str> {
+fn published_host(bind: SocketAddr) -> Result<Option<String>, &'static str> {
     const INVALID_HOST: &str =
-        "PROTON_MCP_HTTP_HOST must be a loopback IP address and nonzero port.";
+        "PROTON_MCP_HTTP_HOST must be a DNS name or loopback IP address with a nonzero port.";
     match std::env::var("PROTON_MCP_HTTP_HOST") {
-        Ok(host) => host
-            .parse::<SocketAddr>()
-            .ok()
-            .filter(|host| host.ip().is_loopback() && host.port() != 0)
-            .map(Some)
-            .ok_or(INVALID_HOST),
+        Ok(host) => parse_published_host(&host).map(Some).ok_or(INVALID_HOST),
         Err(std::env::VarError::NotPresent) if bind.ip().is_loopback() => Ok(None),
         Err(std::env::VarError::NotPresent) => Err(
-            "A non-loopback HTTP listener requires PROTON_MCP_HTTP_HOST to specify the published loopback address.",
+            "A non-loopback HTTP listener requires PROTON_MCP_HTTP_HOST to specify the published host and port.",
         ),
         Err(std::env::VarError::NotUnicode(_)) => Err(INVALID_HOST),
     }
+}
+
+fn parse_published_host(host: &str) -> Option<String> {
+    if let Ok(address) = host.parse::<SocketAddr>() {
+        return (address.ip().is_loopback() && address.port() != 0).then(|| address.to_string());
+    }
+
+    let (name, port) = host.rsplit_once(':')?;
+    port.parse::<NonZeroU16>().ok()?;
+    let name = name.strip_suffix('.').unwrap_or(name);
+    // Numeric addresses must pass the loopback check above.
+    let last_label = name.rsplit('.').next()?;
+    let valid_name = name.len() <= 253
+        && !last_label.bytes().all(|byte| byte.is_ascii_digit())
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() <= 63
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        });
+    (valid_name && port.bytes().all(|byte| byte.is_ascii_digit())).then(|| host.to_owned())
 }
 
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
@@ -311,4 +331,36 @@ fn reply(status: StatusCode, body: Bytes) -> Reply {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_published_host;
+
+    #[test]
+    fn published_host_requires_a_dns_name_or_loopback_ip_with_a_port() {
+        for host in [
+            "proton-mcp:8750",
+            "Proton.Example.:8750",
+            "127.0.0.1:8750",
+            "[::1]:8750",
+        ] {
+            assert_eq!(parse_published_host(host).as_deref(), Some(host));
+        }
+        for host in [
+            "proton-mcp",
+            "proton-mcp:0",
+            "proton-mcp:+8750",
+            "proton-mcp:65536",
+            "proton..example:8750",
+            "-proton:8750",
+            "http://proton-mcp:8750",
+            "user@proton-mcp:8750",
+            "0.0.0.0:8750",
+            "192.168.1.256:8750",
+            "[::]:8750",
+        ] {
+            assert_eq!(parse_published_host(host), None, "{host}");
+        }
+    }
 }
