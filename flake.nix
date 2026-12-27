@@ -79,6 +79,29 @@
         }
       );
 
+      apps = forSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          release = pkgs.writeShellApplication {
+            name = "proton-cli-mcp-release";
+            runtimeInputs = [
+              pkgs.gitMinimal
+              pkgs.gh
+              pkgs.python3
+            ];
+            text = ''exec python3 ${./scripts/release.py} "$@"'';
+          };
+        in
+        {
+          release = {
+            type = "app";
+            program = "${release}/bin/proton-cli-mcp-release";
+            meta.description = "Preview or publish a GitHub source release";
+          };
+        }
+      );
+
       devShells = forSystems (
         system:
         let

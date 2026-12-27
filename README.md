@@ -40,17 +40,11 @@ The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback s
 
 ## Run in a container
 
-On Linux, build the archive and load it with Podman or Docker. The image includes the server, Proton CLI, CA certificates, and timezone data. It runs as UID and GID `10001`.
+Pull the public image from GitHub Container Registry with Podman or Docker. It supports Linux on x86-64 and ARM64, includes the server, Proton CLI, CA certificates, and timezone data, and runs as UID and GID `10001`. [Published image tags](https://github.com/skyl4b/proton-cli-mcp/pkgs/container/proton-cli-mcp)
 
 ```sh
-archive="$(nix build 'path:.#container' --no-link --print-out-paths)"
-podman load -i "$archive"
-```
-
-Set `IMAGE` to the image reference printed by `podman load` and use the same value for the commands below.
-
-```sh
-IMAGE='<image reference from podman load>'
+IMAGE=ghcr.io/skyl4b/proton-cli-mcp:0.1.0
+podman pull "$IMAGE"
 podman volume create proton-mcp-state
 ```
 
@@ -77,6 +71,17 @@ To use the image with a stdio MCP client, run it with `-i` and pass `--stdio` af
 ```sh
 podman run --rm -i -v proton-mcp-state:/var/lib/proton "$IMAGE" --stdio
 ```
+
+### Build the image locally with Nix
+
+On Linux, build the archive from this checkout and load it directly from the Nix store.
+
+```sh
+archive="$(nix build 'path:.#container' --no-link --print-out-paths)"
+podman load -i "$archive"
+```
+
+Set `IMAGE` to the reference shown by `podman load`, then use the volume, sign-in, and run commands above.
 
 ## Tools
 
@@ -138,6 +143,24 @@ cargo clippy --locked --all-targets -- -D warnings
 Run `nix flake check path:.` to build and test the package, regenerate the catalog against the pinned upstream source, and verify its version against the packaged Proton CLI. The flake targets x86-64 Linux, ARM64 Linux, and Apple Silicon macOS. The server version and container image tag come from `Cargo.toml`.
 
 To regenerate the catalog, check out the Proton CLI revision pinned by the flake and run `python3 scripts/generate_catalog.py /path/to/proton-cli data/commands.json`. When upgrading the pin, review the default reads and terminal-only entries against the updated commands.
+
+## Release
+
+Update the package version in `Cargo.toml` and `Cargo.lock`, then commit and push the changes to the default branch on `origin`. Run this from the checkout to preview the version, tag, and commit locally.
+
+```sh
+nix run .#release
+```
+
+Sign in to the GitHub CLI with `gh auth login` before publishing. Publication requires a clean checkout at the current tip of the remote default branch. The command runs `nix flake check`, creates and pushes an annotated tag if needed, and publishes a GitHub source release with generated notes. Pass `--notes-file /path/to/notes.md` after `--publish` to supply your own notes.
+
+```sh
+nix run .#release -- --publish
+```
+
+Publishing the GitHub release triggers the workflow that builds and pushes the versioned GHCR image for both Linux architectures. [Container publishing workflow](.github/workflows/publish-container.yml)
+
+If the tag was pushed but GitHub release creation failed, rerun the same command from the release commit to finish publishing.
 
 ## License
 
