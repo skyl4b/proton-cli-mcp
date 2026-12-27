@@ -33,7 +33,7 @@ impl Settings {
         let binary = env::var_os("PROTON_MCP_BIN")
             .or_else(|| option_env!("PROTON_MCP_PACKAGED_BIN").map(Into::into))
             .map(PathBuf::from)
-            .ok_or("Set PROTON_MCP_BIN to the absolute path of Proton CLI v5.10.1.")?;
+            .ok_or("Set PROTON_MCP_BIN to the absolute path of a Proton CLI executable that matches the bundled catalog.")?;
         if !binary.is_absolute() || !binary.is_file() {
             return Err("PROTON_MCP_BIN must be an absolute path to a Proton CLI executable.");
         }

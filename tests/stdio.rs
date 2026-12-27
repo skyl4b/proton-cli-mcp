@@ -216,6 +216,12 @@ fn catalog_and_policy_are_enforced_over_stdio() {
         json!({"enabled_only": false, "limit": 1}),
     );
     let catalog = client.receive();
+    let bundled_catalog: Value =
+        serde_json::from_str(include_str!("../data/commands.json")).unwrap();
+    assert_eq!(
+        catalog["result"]["structuredContent"]["upstream_version"],
+        bundled_catalog["upstream_version"]
+    );
     assert_eq!(catalog["result"]["structuredContent"]["total"], 466);
     assert_eq!(catalog["result"]["structuredContent"]["next_offset"], 1);
     client.call(4, "proton_describe", json!({"command": "drive items get"}));

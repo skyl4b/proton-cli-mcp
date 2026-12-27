@@ -85,6 +85,10 @@ def main():
     parser.add_argument("upstream", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    release = json.loads((args.upstream / "flake.release.json").read_text(encoding="utf-8"))
+    version = release.get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError("upstream flake.release.json is missing a release version")
     index = args.upstream / "docs/about/commands.md"
     page = index.read_text()
     rows = COMMAND.findall(page)
@@ -97,7 +101,11 @@ def main():
     if len(tools) != len(entries) or RESERVED_TOOLS & tools or any(len(tool) > 64 for tool in tools):
         raise ValueError("duplicate, reserved or overly long MCP tool name")
     encoded = [json.dumps(entry, ensure_ascii=False, separators=(",", ":")) for entry in entries]
-    args.output.write_text("[\n  " + ",\n  ".join(encoded) + "\n]\n")
+    args.output.write_text(
+        f'{{\n  "upstream_version": {json.dumps(version)},\n  "commands": [\n    '
+        + ",\n    ".join(encoded) + "\n  ]\n}\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

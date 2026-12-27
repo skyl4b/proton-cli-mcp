@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     proton-cli = {
-      # This packaging commit points at the v5.10.1 release archives.
+      # The upstream packaging revision pins the release archives.
       url = "github:roman-16/proton-cli/7ccd77fa4ade7a74b902f1fb3a1f6b769e1d64b4";
       inputs.nixpkgs.follows = "nixpkgs";
     };
@@ -17,6 +17,8 @@
       proton-cli,
     }:
     let
+      manifest = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
+      catalogVersion = (builtins.fromJSON (builtins.readFile ./data/commands.json)).upstream_version;
       forSystems = nixpkgs.lib.genAttrs [
         "x86_64-linux"
         "aarch64-linux"
@@ -28,16 +30,18 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          upstream = proton-cli.packages.${system}.default;
           proton =
-            assert proton-cli.packages.${system}.default.version == "5.10.1";
-            proton-cli.packages.${system}.default;
+            assert nixpkgs.lib.assertMsg (upstream.version == catalogVersion)
+              "Proton CLI package version ${upstream.version} does not match the catalog version ${catalogVersion}.";
+            upstream;
         in
         {
           inherit proton;
           default = pkgs.rustPlatform.buildRustPackage (
             {
-              pname = "proton-cli-mcp";
-              version = "0.1.0";
+              pname = manifest.name;
+              inherit (manifest) version;
               src = pkgs.lib.fileset.toSource {
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [
@@ -52,7 +56,7 @@
               PROTON_MCP_PACKAGED_BIN = "${proton}/bin/proton";
               PROTON_MCP_TEST_SHELL = pkgs.runtimeShell;
               PROTON_MCP_TEST_SLEEP = "${pkgs.coreutils}/bin/sleep";
-              meta.mainProgram = "proton-cli-mcp";
+              meta.mainProgram = manifest.name;
             }
             // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
               # The HTTP tests open an ephemeral loopback socket.
@@ -95,12 +99,19 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          proton = self.packages.${system}.proton;
         in
         {
           package = self.packages.${system}.default;
           catalog = pkgs.runCommand "proton-cli-mcp-catalog" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             python3 ${./scripts/generate_catalog.py} ${proton-cli} "$out"
             cmp ${./data/commands.json} "$out"
+            actual="$(${proton}/bin/proton --version)"
+            expected=${nixpkgs.lib.escapeShellArg "proton version ${catalogVersion}"}
+            if [ "$actual" != "$expected" ]; then
+              printf 'Expected %s, got %s\n' "$expected" "$actual" >&2
+              exit 1
+            fi
           '';
         }
       );

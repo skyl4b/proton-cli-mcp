@@ -4,8 +4,6 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const UPSTREAM_VERSION: &str = "5.10.1";
-
 // Keep this list explicit. Some upstream `get` commands have side effects
 // (for example, reading mail can record an invitation response in Calendar).
 const DEFAULT_READS: &[&str] = &[
@@ -97,15 +95,22 @@ pub struct Flag {
     pub description: String,
 }
 
-static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+#[derive(Deserialize)]
+struct Catalog {
+    upstream_version: String,
+    commands: Vec<Entry>,
+}
+
+static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../data/commands.json")).expect("valid embedded catalog")
 });
 
 pub fn entry(name: &str) -> Option<&'static Entry> {
-    let index = ENTRIES
+    let index = CATALOG
+        .commands
         .binary_search_by_key(&name, |entry| entry.name.as_str())
         .ok()?;
-    ENTRIES.get(index)
+    CATALOG.commands.get(index)
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -166,11 +171,15 @@ impl Policy {
     }
 
     pub fn enabled_entries(&self) -> impl Iterator<Item = &'static Entry> + '_ {
-        ENTRIES.iter().filter(|entry| self.access(entry).enabled())
+        CATALOG
+            .commands
+            .iter()
+            .filter(|entry| self.access(entry).enabled())
     }
 
     pub fn enabled_tool(&self, name: &str) -> Option<&'static Entry> {
-        ENTRIES
+        CATALOG
+            .commands
             .iter()
             .find(|entry| entry.tool == name && self.access(entry).enabled())
     }
@@ -232,7 +241,7 @@ impl Policy {
         let words: BTreeSet<_> = query_text.split_whitespace().collect();
         let mut total = 0;
         let mut commands = Vec::new();
-        for entry in ENTRIES.iter() {
+        for entry in &CATALOG.commands {
             let access = self.access(entry);
             if (query.enabled_only && !access.enabled())
                 || (!prefix.is_empty()
@@ -265,7 +274,7 @@ impl Policy {
         }
         let end = query.offset.saturating_add(commands.len());
         Ok(json!({
-            "upstream_version": UPSTREAM_VERSION,
+            "upstream_version": CATALOG.upstream_version,
             "commands": commands,
             "total": total,
             "next_offset": (end < total).then_some(end),
