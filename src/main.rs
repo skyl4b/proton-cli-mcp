@@ -1,4 +1,5 @@
 mod catalog;
+mod confirmation;
 mod http;
 mod process;
 mod server;

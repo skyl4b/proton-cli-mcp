@@ -13,6 +13,25 @@ use serde_json::{Value, json};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_proton-cli-mcp");
 const TOKEN: &str = "http-test-token-01-http-test-token-01";
+const DELETE_EVENT: &str = "proton_calendar_events_delete";
+const DELETE_COMMAND: &str = "calendar events delete";
+const CONFIRMATION_CLI: &str = r#"
+case " $* " in
+  *' calendar events delete '*)
+    printf '%s\n' "$*" >> "$HOME/calendar-calls"
+    [ "$PROTON_CONFIRM" != 'deletions=deny' ] || exit 6
+    case " $* " in
+      *' --dry-run '*)
+        case " $* " in *' --yes '*) exit 7 ;; esac
+        printf '{"preview":true}\n'
+        ;;
+      *' --yes '*) printf '{"deleted":true}\n' ;;
+      *) exit 6 ;;
+    esac
+    exit 0
+    ;;
+esac
+"#;
 
 struct Server {
     child: Child,
@@ -22,6 +41,10 @@ struct Server {
 
 impl Server {
     fn start(bind: &str, published_host: Option<&str>) -> Self {
+        Self::start_configured(bind, published_host, &[])
+    }
+
+    fn start_configured(bind: &str, published_host: Option<&str>, env: &[(&str, &str)]) -> Self {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let home =
@@ -30,7 +53,7 @@ impl Server {
         let cli = home.join("proton");
         let shell = option_env!("PROTON_MCP_TEST_SHELL").unwrap_or("/bin/sh");
         let sleep = option_env!("PROTON_MCP_TEST_SLEEP").unwrap_or("/bin/sleep");
-        fs::write(&cli, format!("#!{shell}\n[ -z \"$PROTON_MCP_HTTP_TOKEN\" ] || exit 7\ncase \" $* \" in *' --keyword=slow '*) printf ready > \"$HOME/running\"; exec '{sleep}' 3;; esac\nprintf '{{\"fake\":true}}\\n'\n")).unwrap();
+        fs::write(&cli, format!("#!{shell}\n[ -z \"$PROTON_MCP_HTTP_TOKEN\" ] || exit 7\n{CONFIRMATION_CLI}\ncase \" $* \" in *' --keyword=slow '*) printf ready > \"$HOME/running\"; exec '{sleep}' 3;; esac\nprintf '{{\"fake\":true}}\\n'\n")).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(BINARY);
         command
@@ -40,6 +63,7 @@ impl Server {
             .env("PROTON_MCP_BIN", cli)
             .env("PROTON_MCP_HTTP_TOKEN", TOKEN)
             .env("PROTON_MCP_TIMEOUT_SECONDS", "1")
+            .envs(env.iter().copied())
             .stderr(Stdio::piped());
         if let Some(host) = published_host {
             command.env("PROTON_MCP_HTTP_HOST", host);
@@ -125,6 +149,137 @@ impl Drop for Server {
 
 fn parse_response(response: &str) -> Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn modern_delete(server: &Server, id: u32, mut params: Value, capability: Value) -> Value {
+    params["name"] = json!(DELETE_EVENT);
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": capability,
+    });
+    let body =
+        json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params}).to_string();
+    let headers = format!(
+        "Authorization: Bearer {TOKEN}\r\nMCP-Protocol-Version: 2026-07-28\r\nMCP-Method: tools/call\r\nMCP-Name: {DELETE_EVENT}\r\n"
+    );
+    let (status, response) = server.request("POST", &server.address.to_string(), &headers, &body);
+    assert_eq!(status, 200, "{response}");
+    parse_response(&response)["result"].clone()
+}
+
+#[test]
+fn confirmation_allows_only_the_approved_invocation_once() {
+    let server = Server::start_configured(
+        "127.0.0.1:0",
+        None,
+        &[
+            ("PROTON_MCP_PROFILE", "work"),
+            ("PROTON_MCP_ALLOW", DELETE_COMMAND),
+            ("PROTON_MCP_CONFIRM", DELETE_COMMAND),
+        ],
+    );
+    let call =
+        |id, params| modern_delete(&server, id, params, json!({"elicitation": {"form": {}}}));
+    let arguments = json!({"refs":["event-1"], "onwards":false});
+    let prompt = call(1, json!({"arguments":arguments}));
+    assert_eq!(prompt["resultType"], "input_required");
+    let elicitation = &prompt["inputRequests"]["confirm"];
+    assert_eq!(elicitation["method"], "elicitation/create");
+    let message = elicitation["params"]["message"].as_str().unwrap();
+    for expected in [DELETE_COMMAND, "work", "event-1", "\"onwards\":false"] {
+        assert!(message.contains(expected), "{message}");
+    }
+    let retry = json!({
+        "arguments":arguments,
+        "requestState":prompt["requestState"],
+        "inputResponses":{"confirm":{"action":"accept"}},
+    });
+    let mut changed = retry.clone();
+    changed["arguments"]["refs"] = json!(["event-2"]);
+    assert_eq!(call(2, changed)["isError"], true);
+    let mut changed = retry.clone();
+    changed["arguments"]["onwards"] = json!(true);
+    assert_eq!(call(3, changed)["isError"], true);
+    assert_eq!(call(1, retry.clone())["isError"], true);
+    let calls = server.home.join("calendar-calls");
+    assert!(!calls.exists());
+
+    assert_eq!(
+        call(4, retry.clone())["structuredContent"]["data"]["deleted"],
+        true
+    );
+    assert_eq!(call(5, retry)["isError"], true);
+    let next = call(6, json!({"arguments":arguments}));
+    assert_eq!(next["resultType"], "input_required");
+    assert_ne!(next["requestState"], prompt["requestState"]);
+    let mut decline = json!({
+        "arguments":arguments,
+        "requestState":next["requestState"],
+        "inputResponses":{"confirm":{"action":"decline"}},
+    });
+    assert_eq!(call(7, decline.clone())["isError"], true);
+    decline["inputResponses"]["confirm"] = json!({"action":"accept", "content":{}});
+    assert_eq!(call(8, decline)["isError"], true);
+    let recorded = fs::read_to_string(calls).unwrap();
+    assert_eq!(recorded.lines().count(), 1);
+    assert!(recorded.starts_with("--yes "));
+    assert!(recorded.contains("--onwards=false -- event-1"));
+
+    let preview = call(9, json!({"arguments":{"refs":["event-1"], "dry_run":true}}));
+    assert_eq!(preview["structuredContent"]["data"]["preview"], true);
+}
+
+#[test]
+fn confirmation_requires_a_capable_client_and_preserves_upstream_denials() {
+    let server = Server::start_configured(
+        "127.0.0.1:0",
+        None,
+        &[
+            ("PROTON_MCP_ALLOW", DELETE_COMMAND),
+            ("PROTON_MCP_CONFIRM", DELETE_COMMAND),
+            ("PROTON_CONFIRM", "deletions=deny"),
+        ],
+    );
+    let arguments = json!({"refs":["event-1"]});
+    let params = json!({"name":DELETE_EVENT, "arguments":arguments});
+    let legacy = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":params});
+    let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+    let (_, response) = server.request(
+        "POST",
+        &server.address.to_string(),
+        &auth,
+        &legacy.to_string(),
+    );
+    assert_eq!(parse_response(&response)["result"]["isError"], true);
+    let call = |id, params| modern_delete(&server, id, params, json!({"elicitation": {}}));
+    let unsupported = modern_delete(
+        &server,
+        2,
+        params.clone(),
+        json!({"elicitation":{"url":{}}}),
+    );
+    assert_eq!(unsupported["isError"], true);
+    let mut direct_yes = params.clone();
+    direct_yes["arguments"]["yes"] = json!(true);
+    assert_eq!(call(3, direct_yes)["isError"], true);
+    assert!(!server.home.join("calendar-calls").exists());
+
+    let prompt = call(4, params);
+    let denied = call(
+        5,
+        json!({
+            "arguments":arguments,
+            "requestState":prompt["requestState"],
+            "inputResponses":{"confirm":{"action":"accept", "content":{}}},
+        }),
+    );
+    assert_eq!(denied["isError"], true);
+    assert!(
+        denied["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("code 6")
+    );
 }
 
 #[test]

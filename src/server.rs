@@ -2,12 +2,13 @@ use std::io;
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::catalog::{self, Search};
+use crate::catalog::{self, Entry, Search};
+use crate::confirmation;
 use crate::process::{self, Settings, structured, tool_error};
 use crate::tools;
 
@@ -180,7 +181,9 @@ pub async fn stateless(
         immediate?
     };
     if modern && let Some(result) = reply.get_mut("result") {
-        result["resultType"] = json!("complete");
+        if result.get("resultType").is_none() {
+            result["resultType"] = json!("complete");
+        }
         result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": server_info()});
         if cacheable {
             result["ttlMs"] = json!(60_000);
@@ -307,20 +310,24 @@ impl Session<'_> {
     }
 
     fn call(&mut self, id: Value, params: Option<&Value>) -> Option<Value> {
-        let Some(name) = params
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-        else {
+        let Some(params) = params else {
+            return Some(rpc_error(id, -32602, "A tool name is required."));
+        };
+        let Some(name) = params["name"].as_str() else {
             return Some(rpc_error(id, -32602, "A tool name is required."));
         };
         let Value::Object(args) = params
-            .and_then(|params| params.get("arguments"))
+            .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}))
         else {
             return Some(rpc_error(id, -32602, "Tool arguments must be an object."));
         };
+        let retry = params.get("requestState").is_some() || params.get("inputResponses").is_some();
         let result = match name {
+            "proton_catalog" | "proton_describe" if retry => {
+                Err("This tool did not request confirmation.")
+            }
             "proton_catalog" => decode::<Search>(Value::Object(args))
                 .and_then(|search| self.settings.policy.search(&search))
                 .map(structured),
@@ -339,26 +346,68 @@ impl Session<'_> {
                         tool_error("A Proton CLI call is already running. Wait for it to finish."),
                     ));
                 }
-                match self.settings.prepare(entry, args) {
-                    Ok(invocation) => {
-                        let (cancel, receiver) = if self.http.is_none() {
-                            let (cancel, receiver) = oneshot::channel();
-                            (Some(cancel), Some(receiver))
-                        } else {
-                            (None, None)
-                        };
-                        self.active = Some(Active {
-                            id,
-                            cancel,
-                            task: tokio::spawn(process::execute(invocation, receiver)),
-                        });
-                        return None;
-                    }
+                match self.call_proton(&id, entry, args, params, retry) {
+                    Ok(Some(result)) => Ok(result),
+                    Ok(None) => return None,
                     Err(error) => Err(error),
                 }
             }
         };
         Some(success(id, result.unwrap_or_else(tool_error)))
+    }
+
+    fn call_proton(
+        &mut self,
+        id: &Value,
+        entry: &'static Entry,
+        args: Map<String, Value>,
+        params: &Value,
+        retry: bool,
+    ) -> Result<Option<Value>, &'static str> {
+        let confirmation_args = self
+            .settings
+            .policy
+            .requires_confirmation(entry)
+            .then(|| args.clone());
+        let prepared = self.settings.prepare(entry, args)?;
+        let per_call_approval = if let Some(args) = confirmation_args.filter(|_| !prepared.dry_run)
+        {
+            if self.http != Some(HttpProtocol::Modern) || !confirmation::supports_form(params) {
+                return Err(
+                    "This Proton command requires MCP 2026-07-28 HTTP with form elicitation.",
+                );
+            }
+            if !retry {
+                return self
+                    .settings
+                    .confirmations
+                    .request(entry, args, id.clone(), &self.settings.profile)
+                    .map(Some);
+            }
+            self.settings
+                .confirmations
+                .accept(entry, &args, id, params)?;
+            true
+        } else {
+            if retry {
+                return Err("This invocation did not request confirmation.");
+            }
+            false
+        };
+
+        let invocation = self.settings.invocation(prepared, per_call_approval)?;
+        let (cancel, receiver) = if self.http.is_none() {
+            let (cancel, receiver) = oneshot::channel();
+            (Some(cancel), Some(receiver))
+        } else {
+            (None, None)
+        };
+        self.active = Some(Active {
+            id: id.clone(),
+            cancel,
+            task: tokio::spawn(process::execute(invocation, receiver)),
+        });
+        Ok(None)
     }
 }
 

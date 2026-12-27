@@ -108,9 +108,14 @@ fn command_tool(policy: &Policy, entry: &Entry) -> Value {
     }
     input_schema["properties"] = json!(properties);
     let read_only = entry.is_reviewed_read();
+    let confirmation = if policy.requires_confirmation(entry) {
+        " Calls require confirmation unless they are dry runs."
+    } else {
+        ""
+    };
     json!({
         "name": entry.tool,
-        "description": format!("{}. CLI syntax is `{}`.", entry.summary.trim_end_matches('.'), entry.usage),
+        "description": format!("{}. CLI syntax is `{}`.{confirmation}", entry.summary.trim_end_matches('.'), entry.usage),
         "annotations": {"readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": true},
         "inputSchema": input_schema,
     })

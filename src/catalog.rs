@@ -132,10 +132,16 @@ pub struct Policy {
     default_reads: bool,
     allowed: BTreeSet<String>,
     approved: BTreeSet<String>,
+    confirmation_required: BTreeSet<String>,
 }
 
 impl Policy {
-    pub fn new(default_reads: bool, allow: &str, approve: &str) -> Result<Self, &'static str> {
+    pub fn new(
+        default_reads: bool,
+        allow: &str,
+        approve: &str,
+        confirm: &str,
+    ) -> Result<Self, &'static str> {
         let allowed = names(
             allow,
             "PROTON_MCP_ALLOW contains an unknown or terminal-only command.",
@@ -147,10 +153,21 @@ impl Policy {
         if !approved.is_subset(&allowed) {
             return Err("PROTON_MCP_APPROVE requires the same commands in PROTON_MCP_ALLOW.");
         }
+        let confirmation_required = names(
+            confirm,
+            "PROTON_MCP_CONFIRM contains an unknown or terminal-only command.",
+        )?;
+        if !confirmation_required.is_subset(&allowed) {
+            return Err("PROTON_MCP_CONFIRM requires the same commands in PROTON_MCP_ALLOW.");
+        }
+        if !confirmation_required.is_disjoint(&approved) {
+            return Err("Choose either PROTON_MCP_CONFIRM or PROTON_MCP_APPROVE for each command.");
+        }
         Ok(Self {
             default_reads,
             allowed,
             approved,
+            confirmation_required,
         })
     }
 
@@ -168,6 +185,10 @@ impl Policy {
 
     pub fn approved(&self, entry: &Entry) -> bool {
         self.approved.contains(&entry.name)
+    }
+
+    pub fn requires_confirmation(&self, entry: &Entry) -> bool {
+        self.confirmation_required.contains(&entry.name)
     }
 
     pub fn enabled_entries(&self) -> impl Iterator<Item = &'static Entry> + '_ {
@@ -229,6 +250,7 @@ impl Policy {
             "global_string_options": if access.enabled() { GLOBAL_OPTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>() } else { Vec::new() },
             "stdin_allowed": access == Access::Allowed,
             "upstream_confirmation_preapproved": self.approved(entry),
+            "requires_per_call_confirmation": self.requires_confirmation(entry),
         })
     }
 

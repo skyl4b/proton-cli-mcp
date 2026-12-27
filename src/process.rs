@@ -14,15 +14,18 @@ use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::catalog::{Access, Entry, FlagType, Policy};
+use crate::confirmation::Confirmations;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_ARG: usize = 64 * 1024;
+const YES: &str = "--yes";
 pub const MAX_VALUES: usize = 64;
 
 pub struct Settings {
     pub policy: Policy,
+    pub confirmations: Confirmations,
     binary: PathBuf,
-    profile: String,
+    pub profile: String,
     timeout: Duration,
     execution_slot: Arc<Semaphore>,
     stopping: watch::Sender<bool>,
@@ -65,9 +68,11 @@ impl Settings {
             default_reads,
             &setting("PROTON_MCP_ALLOW", "")?,
             &setting("PROTON_MCP_APPROVE", "")?,
+            &setting("PROTON_MCP_CONFIRM", "")?,
         )?;
         Ok(Self {
             policy,
+            confirmations: Confirmations::default(),
             binary,
             profile,
             timeout: Duration::from_secs(timeout),
@@ -119,12 +124,19 @@ pub struct Invocation {
     stopping: watch::Receiver<bool>,
 }
 
+pub struct PreparedInvocation {
+    argv: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    format: Format,
+    pub dry_run: bool,
+}
+
 impl Settings {
     pub fn prepare(
         &self,
         entry: &Entry,
         mut arguments: Map<String, Value>,
-    ) -> Result<Invocation, &'static str> {
+    ) -> Result<PreparedInvocation, &'static str> {
         let access = self.policy.access(entry);
         if !access.enabled() {
             return Err("This Proton command is disabled by the launch policy.");
@@ -188,7 +200,7 @@ impl Settings {
         if dry_run {
             argv.push("--dry-run".into());
         } else if self.policy.approved(entry) {
-            argv.push("--yes".into());
+            argv.push(YES.into());
         }
         argv.extend(entry.name.split(' ').map(str::to_owned));
         for (field, value) in arguments {
@@ -205,14 +217,33 @@ impl Settings {
             argv.push("--".into());
             argv.extend(positionals);
         }
+        let confirmation_bytes = if self.policy.requires_confirmation(entry) && !dry_run {
+            YES.len() + 1
+        } else {
+            0
+        };
         if argv
             .iter()
             .any(|arg| arg.len() > MAX_ARG || arg.contains('\0'))
-            || argv.iter().map(|arg| arg.len() + 1).sum::<usize>() > 2 * MAX_ARG
+            || argv.iter().map(|arg| arg.len() + 1).sum::<usize>() + confirmation_bytes
+                > 2 * MAX_ARG
         {
             return Err("Arguments exceed the allowed size or contain a NUL character.");
         }
 
+        Ok(PreparedInvocation {
+            argv,
+            stdin,
+            format,
+            dry_run,
+        })
+    }
+
+    pub fn invocation(
+        &self,
+        mut prepared: PreparedInvocation,
+        per_call_approval: bool,
+    ) -> Result<Invocation, &'static str> {
         if *self.stopping.borrow() {
             return Err("The Proton MCP server is shutting down.");
         }
@@ -222,8 +253,11 @@ impl Settings {
             .try_acquire_owned()
             .map_err(|_| "A Proton CLI call is already running. Wait for it to finish.")?;
 
+        if per_call_approval && !prepared.dry_run {
+            prepared.argv.insert(0, YES.into());
+        }
         let mut command = Command::new(&self.binary);
-        command.args(argv).env_clear();
+        command.args(prepared.argv).env_clear();
         for name in [
             "HOME",
             "XDG_CONFIG_HOME",
@@ -242,7 +276,7 @@ impl Settings {
         }
         command
             .env("PROTON_NO_UPDATE_CHECK", "1")
-            .stdin(if stdin.is_some() {
+            .stdin(if prepared.stdin.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -255,8 +289,8 @@ impl Settings {
         Ok(Invocation {
             _permit: permit,
             command,
-            stdin,
-            format,
+            stdin: prepared.stdin,
+            format: prepared.format,
             timeout: self.timeout,
             stopping: self.stopping.subscribe(),
         })

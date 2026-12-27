@@ -45,7 +45,7 @@ The listener returns JSON over Streamable HTTP and supports MCP `2026-07-28` dis
 Pull the public image from GitHub Container Registry with Podman or Docker. It supports Linux on x86-64 and ARM64, includes the server, Proton CLI, CA certificates, and timezone data, and runs as UID and GID `10001`. [Published image tags](https://github.com/skyl4b/proton-cli-mcp/pkgs/container/proton-cli-mcp)
 
 ```sh
-IMAGE=ghcr.io/skyl4b/proton-cli-mcp:0.1.1
+IMAGE=ghcr.io/skyl4b/proton-cli-mcp:0.1.2
 podman pull "$IMAGE"
 podman volume create proton-mcp-state
 ```
@@ -126,7 +126,8 @@ These launch variables expose calendar event reads and creation.
 | `PROTON_MCP_PROFILE` | Proton CLI profile. Defaults to `default`. Start with a letter or digit and use up to 64 letters, digits, dots, underscores, or hyphens. |
 | `PROTON_MCP_DEFAULT_READS` | `1` enables the built-in read set. Set `0` to require opt-in for every command. |
 | `PROTON_MCP_ALLOW` | Comma-separated canonical commands without the `proton` prefix. Grants the command's local options and stdin access. |
-| `PROTON_MCP_APPROVE` | Comma-separated subset of `PROTON_MCP_ALLOW` whose calls receive upstream `--yes`. Proton CLI still enforces explicit denies. Leave unset to preserve interactive confirmation requirements. |
+| `PROTON_MCP_APPROVE` | Comma-separated subset of `PROTON_MCP_ALLOW` whose calls receive standing approval through upstream `--yes`. Proton CLI still enforces explicit denies. |
+| `PROTON_MCP_CONFIRM` | Comma-separated subset of `PROTON_MCP_ALLOW` whose calls require per-call confirmation. Leave these commands out of `PROTON_MCP_APPROVE`. |
 | `PROTON_MCP_TIMEOUT_SECONDS` | Per-call execution timeout, from 1 to 600 seconds. Defaults to 60. |
 | `PROTON_MCP_BIN` | Optional absolute path to a trusted Proton CLI executable that matches the release pinned by the flake. |
 
@@ -135,6 +136,12 @@ An opted-in command that supports upstream previews can use `dry_run: true` with
 The server uses direct process arguments and strips the child environment down to OS paths, timezone and trust-store settings, and the operator's `PROTON_CONFIRM` policy. It reserves the account profile, endpoint, confirmation, and logging flags at the server boundary. Opted-in account commands such as `account logout --all` can affect other profiles by design. Upstream stderr stays out of MCP responses. [Proton CLI account commands](https://github.com/roman-16/proton-cli/blob/main/docs/account/account.md)
 
 The server runs one CLI call at a time and enforces a 256 KiB request limit and a 1 MiB CLI output limit. A server shutdown, CLI timeout, or stdio cancellation stops the active CLI and its process group on Unix. After an interrupted change, check Proton state before retrying. [Proton CLI output and exit codes](https://github.com/roman-16/proton-cli/blob/main/docs/using/output.md)
+
+### Approve a specific call
+
+To ask before deleting events, include `calendar events delete` in both `PROTON_MCP_ALLOW` and `PROTON_MCP_CONFIRM`. Use Streamable HTTP with an MCP `2026-07-28` client that supports form elicitation, such as FastMCP 4 with a handler that presents the prompt to the user. The prompt shows the Proton profile and exact arguments, including the event references and any recurring-event options. [FastMCP protocol negotiation](https://gofastmcp.com/docs/clients/client#protocol-negotiation)
+
+Approval expires after two minutes and can be used once for the same tool and arguments. The server adds `--yes` only after acceptance, and Proton CLI still enforces its explicit denies. Dry runs still use `--dry-run` without approval or `--yes`. Guarded changes fail for stdio, older HTTP clients, and clients without form elicitation. The server trusts the authenticated client to obtain the user's decision. Event-level rules belong in the client or proxy. [MCP form elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)
 
 ## Develop
 
