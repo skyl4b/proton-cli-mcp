@@ -157,11 +157,7 @@ fn stdio_rejects_non_request_json_and_stays_usable() {
 fn sigterm_reaps_active_cli_and_stops_its_helper() {
     let mut client = Client::new(&[]);
     client.initialize();
-    client.call(
-        2,
-        "proton_run",
-        json!({"command":"contacts list", "options":{"keyword":"shutdown"}}),
-    );
+    client.call(2, "proton_contacts_list", json!({"keyword":"shutdown"}));
     let starts_before = std::time::Instant::now() + Duration::from_secs(3);
     while !client.directory.join("cli-started").exists() {
         assert!(
@@ -190,13 +186,30 @@ fn catalog_and_policy_are_enforced_over_stdio() {
     assert_eq!(client.receive()["error"]["code"], -32002);
     client.initialize();
     client.request(2, "tools/list", json!({}));
+    let listing = client.receive();
+    let listed = listing["result"]["tools"].as_array().unwrap();
+    let mail_list = listed
+        .iter()
+        .find(|tool| tool["name"] == "proton_mail_messages_list")
+        .unwrap();
+    assert_eq!(mail_list["annotations"]["readOnlyHint"], true);
     assert_eq!(
-        client.receive()["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+        mail_list["inputSchema"]["properties"]["unread"]["type"],
+        "boolean"
     );
+    assert_eq!(
+        mail_list["inputSchema"]["properties"]["limit"]["type"],
+        "integer"
+    );
+    let contact = listed
+        .iter()
+        .find(|tool| tool["name"] == "proton_contacts_get")
+        .unwrap();
+    assert_eq!(contact["inputSchema"]["required"], json!(["ref"]));
+    assert!(!listed.iter().any(|tool| matches!(
+        tool["name"].as_str(),
+        Some("proton_run" | "proton_mail_messages_send" | "proton_pass_items_get" | "proton_api")
+    )));
     client.call(
         3,
         "proton_catalog",
@@ -208,41 +221,46 @@ fn catalog_and_policy_are_enforced_over_stdio() {
     client.call(4, "proton_describe", json!({"command": "drive items get"}));
     let description = client.receive();
     assert_eq!(
+        description["result"]["structuredContent"]["tool"],
+        "proton_drive_items_get"
+    );
+    assert_eq!(
         description["result"]["structuredContent"]["local_options"]["link-password-file"]["enabled"],
         false
     );
 
-    for (id, args) in [
-        (
-            5,
-            json!({"command": "mail messages get", "positionals": ["subject"]}),
-        ),
-        (
-            6,
-            json!({"command": "pass items get", "positionals": ["login"]}),
-        ),
-        (7, json!({"command": "api", "positionals": ["GET", "/"]})),
-        (
-            8,
-            json!({"command": "drive items list", "options": {"link-password-file": "/tmp/secret"}}),
-        ),
+    for (id, tool) in [
+        (5, "proton_mail_messages_get"),
+        (6, "proton_pass_items_get"),
+        (7, "proton_api"),
+        (8, "proton_run"),
+    ] {
+        client.call(id, tool, json!({}));
+        assert_eq!(client.receive()["error"]["code"], -32602);
+    }
+    for (id, tool, args) in [
         (
             9,
-            json!({"command": "contacts list", "options": {"api-url": "https://example.com"}}),
+            "proton_drive_items_list",
+            json!({"link_password_file": "/tmp/secret"}),
         ),
         (
             10,
-            json!({"command": "contacts list", "options": {"limit": "1"}}),
+            "proton_contacts_list",
+            json!({"api_url": "https://example.com"}),
         ),
+        (11, "proton_contacts_list", json!({"limit": "1"})),
+        (
+            12,
+            "proton_contacts_list",
+            json!({"command": "pass items get"}),
+        ),
+        (13, "proton_contacts_get", json!({})),
     ] {
-        client.call(id, "proton_run", args);
+        client.call(id, tool, args);
         assert_eq!(client.receive()["result"]["isError"], true);
     }
-    client.call(
-        11,
-        "proton_run",
-        json!({"command": "contacts list", "options": {"limit": 1}}),
-    );
+    client.call(14, "proton_contacts_list", json!({"limit": 1}));
     assert_eq!(
         client.receive()["result"]["structuredContent"]["data"]["fake"],
         true
@@ -250,19 +268,75 @@ fn catalog_and_policy_are_enforced_over_stdio() {
 }
 
 #[test]
+fn tool_listing_paginates_only_enabled_commands() {
+    let mut lookup = Client::new(&[]);
+    lookup.initialize();
+    lookup.call(
+        2,
+        "proton_catalog",
+        json!({"enabled_only": false, "limit": 100}),
+    );
+    let response = lookup.receive();
+    let commands: Vec<_> = response["result"]["structuredContent"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["access"] != "terminal_only")
+        .collect();
+    let allow = commands
+        .iter()
+        .map(|entry| entry["command"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = Client::new(&[
+        ("PROTON_MCP_DEFAULT_READS", "0"),
+        ("PROTON_MCP_ALLOW", &allow),
+    ]);
+    client.initialize();
+    client.request(2, "tools/list", json!({}));
+    let first = client.receive();
+    let cursor = first["result"]["nextCursor"]
+        .as_str()
+        .expect("a second page");
+    client.request(3, "tools/list", json!({"cursor": cursor}));
+    let second = client.receive();
+    assert!(second["result"].get("nextCursor").is_none());
+    let listed: Vec<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["result"]["tools"].as_array().unwrap())
+        .map(|tool| &tool["name"])
+        .collect();
+    assert_eq!(listed.len(), commands.len() + 2);
+    assert!(
+        commands
+            .iter()
+            .all(|entry| listed.contains(&&entry["tool"]))
+    );
+    client.request(4, "tools/list", json!({"cursor": "tools-1"}));
+    assert_eq!(client.receive()["error"]["code"], -32602);
+}
+
+#[test]
 fn invokes_cli_with_literal_arguments_and_cleared_credentials() {
     let mut client = Client::new(&[
         ("PROTON_MCP_PROFILE", "work"),
         ("PROTON_MCP_DEFAULT_READS", "0"),
-        ("PROTON_MCP_ALLOW", "contacts get, mail messages send"),
+        (
+            "PROTON_MCP_ALLOW",
+            "contacts get, contacts delete, drive items upload, mail messages send, mail messages attachments list",
+        ),
         ("PROTON_MCP_APPROVE", "mail messages send"),
     ]);
     client.initialize();
-    client.call(2, "proton_run", json!({"command": "contacts list"}));
-    assert_eq!(client.receive()["result"]["isError"], true);
-    client.call(3, "proton_run", json!({
-        "command": "contacts get", "format": "text", "positionals": ["--profile=other; echo injected"],
-    }));
+    client.call(2, "proton_contacts_list", json!({}));
+    assert_eq!(client.receive()["error"]["code"], -32602);
+    client.call(
+        3,
+        "proton_contacts_get",
+        json!({
+            "output_format": "text", "ref": "--profile=other; echo injected",
+        }),
+    );
     let response = client.receive();
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("argv=--profile=work\n"));
@@ -272,16 +346,59 @@ fn invokes_cli_with_literal_arguments_and_cleared_credentials() {
     assert!(text.contains("endpoint=\ncredential=\n"));
     assert!(!text.contains("argv=--yes\n"));
 
-    client.call(4, "proton_run", json!({
-        "command": "mail messages send", "format": "text", "stdin_base64": "aGVsbG8K",
-        "options": {"to": ["a@example.com", "b@example.com"], "subject": "literal", "html": false},
-    }));
+    client.call(
+        4,
+        "proton_mail_messages_send",
+        json!({
+            "output_format": "text", "stdin_base64": "aGVsbG8K",
+            "to": ["a@example.com", "b@example.com"], "subject": "literal", "html": false,
+        }),
+    );
     let response = client.receive();
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("argv=--yes\n"));
     assert!(text.contains("argv=--to=a@example.com\nargv=--to=b@example.com\n"));
     assert!(text.contains("argv=--html=false\n"));
     assert!(text.contains("stdin=hello\n"));
+
+    client.call(5, "proton_contacts_delete", json!({"refs": []}));
+    assert_eq!(client.receive()["result"]["isError"], true);
+    client.call(
+        6,
+        "proton_contacts_delete",
+        json!({"refs": ["contact-1", "contact-2"], "output_format": "text"}),
+    );
+    let response = client.receive();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("argv=--\nargv=contact-1\nargv=contact-2\n")
+    );
+    client.call(
+        7,
+        "proton_drive_items_upload",
+        json!({"src": "team.csv", "output_format": "text"}),
+    );
+    let response = client.receive();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("argv=--\nargv=team.csv\nendpoint=\ncredential=\n")
+    );
+    client.call(
+        8,
+        "proton_mail_messages_attachments_list",
+        json!({"ref": "message-1", "include_inline": true, "output_format": "text"}),
+    );
+    let response = client.receive();
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("argv=--include-inline=true\nargv=--\nargv=message-1\n")
+    );
 }
 
 #[test]
@@ -293,11 +410,7 @@ fn timeouts_cancellation_and_output_limits_keep_stdio_usable() {
         (3, "large", "1 MiB"),
         (4, "slow", "timed out"),
     ] {
-        client.call(
-            id,
-            "proton_run",
-            json!({"command": "contacts list", "options": {"keyword": keyword}}),
-        );
+        client.call(id, "proton_contacts_list", json!({"keyword": keyword}));
         let response = client.receive();
         assert_eq!(response["result"]["isError"], true);
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
@@ -305,11 +418,7 @@ fn timeouts_cancellation_and_output_limits_keep_stdio_usable() {
         assert!(!text.contains("private diagnostic"));
     }
 
-    client.call(
-        5,
-        "proton_run",
-        json!({"command": "contacts list", "options": {"keyword": "slow"}}),
-    );
+    client.call(5, "proton_contacts_list", json!({"keyword": "slow"}));
     client.request(6, "ping", json!({}));
     assert_eq!(client.receive()["id"], 6);
     client.send(

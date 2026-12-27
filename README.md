@@ -86,22 +86,24 @@ podman run --rm -i -v proton-mcp-state:/var/lib/proton proton-cli-mcp:0.1.0 --st
 
 ## Tools
 
+Each enabled Proton CLI command has its own MCP tool. The catalog generator reads the pinned upstream documentation to produce tool names, descriptions, named positional arguments, and typed flags. `tools/list` advertises the tools available under the launch policy, while the lookup tools can show the full command catalog.
+
 | Tool | Use |
 | --- | --- |
-| `proton_catalog` | Find commands by namespace or keywords. Set `enabled_only` to `false` to see all 466 documented commands. Pass the returned `next_offset` as `offset` to fetch the next page. |
-| `proton_describe` | Inspect a command's positional usage, option types, and current access. |
-| `proton_run` | Execute an enabled command on the configured profile. |
+| `proton_mail_messages_list` | List messages with typed filters such as `unread`, `folder`, and `limit`. |
+| `proton_contacts_get` | Look up a contact using `ref`. |
+| `proton_catalog` | Find commands and their tool names by namespace or keywords. Set `enabled_only` to `false` to see all 466 documented commands. Pass the returned `next_offset` as `offset` to fetch the next page. |
+| `proton_describe` | Inspect a command's tool name, positional usage, flag types, and current access. |
 
-These `proton_run` arguments list ten unread messages.
+Call `proton_mail_messages_list` with these arguments to list ten unread messages.
 
 ```json
-{
-  "command": "mail messages list",
-  "options": { "unread": true, "limit": 10 }
-}
+{ "unread": true, "limit": 10 }
 ```
 
-Use `positionals` for inputs in the order shown in the command synopsis. Use long option names without `--`, with JSON values matching the types from `proton_describe`. Both upstream repeatable string types take arrays. JSON is the default output format. Parsed JSON is returned in `structuredContent.data`, with a text copy for MCP clients. Plain text and YAML are also available through `format`. Binary stdout that cannot be decoded as UTF-8 is returned as base64.
+Use the field names from each tool's input schema. A positional `REF` becomes `ref`, a repeatable `REF...` becomes a `refs` array, and a flag such as `--include-inline` becomes `include_inline`. Repeatable string flags also take arrays. Set `output_format` to request plain text or YAML. By default, parsed JSON is returned in `structuredContent.data`, with a text copy for MCP clients. Binary stdout that cannot be decoded as UTF-8 is returned as base64.
+
+If you registered an earlier build, refresh the tool list in your MCP client and migrate `proton_run` calls to the corresponding command tools. [Refresh tools in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata)
 
 ## Access and session behavior
 

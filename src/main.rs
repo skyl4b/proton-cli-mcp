@@ -2,6 +2,7 @@ mod catalog;
 mod http;
 mod process;
 mod server;
+mod tools;
 
 use std::process::ExitCode;
 use std::sync::Arc;

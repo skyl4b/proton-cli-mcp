@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract canonical commands and local options from a proton-cli checkout."""
+"""Extract MCP names, positional arguments and options from proton-cli docs."""
 
 import argparse
 import json
@@ -12,6 +12,11 @@ HEADING = re.compile(r"^#{1,3} (.+)$", re.M)
 SYNOPSIS = re.compile(r"^```\n(proton [^\n]+)\n```$", re.M)
 FLAG = re.compile(r"^\| `(?:-[a-zA-Z0-9], )?--([a-z0-9-]+)(?: (\w+))?` \| (.*) \|$", re.M)
 TYPES = {"bool", "int", "string", "stringArray", "stringSlice"}
+POSITIONAL = re.compile(r"([A-Z][A-Z0-9_]*)(\.\.\.)?")
+RESERVED_FIELDS = {
+    "output_format", "dry_run", "stdin", "stdin_base64", "zone", "upload_limit", "download_limit",
+}
+RESERVED_TOOLS = {"proton_catalog", "proton_describe", "proton_run"}
 
 
 def command_section(page, anchor):
@@ -44,10 +49,33 @@ def read_command(index, name, link, summary):
             raise ValueError(f"unrecognized or duplicate flag for {name}: {flag} {kind}")
         flags[flag] = {"type": kind, "description": description.replace(r"\|", "|")}
 
+    positionals = []
+    argument_tokens = synopsis[1][len(f"proton {name}"):].split()
+    option_fields = {flag.replace("-", "_") for flag in flags}
+    if RESERVED_FIELDS & option_fields:
+        raise ValueError(f"reserved field in option table for {name}")
+    fields = RESERVED_FIELDS | option_fields
+    for position, token in enumerate(argument_tokens):
+        optional = token.startswith("[") and token.endswith("]")
+        match = POSITIONAL.fullmatch(token[1:-1] if optional else token)
+        if not match:
+            raise ValueError(f"unrecognized positional argument for {name}: {token}")
+        placeholder, variadic = match.groups()
+        argument = placeholder.lower() + ("s" if variadic else "")
+        if argument in fields or ((optional or variadic) and position != len(argument_tokens) - 1):
+            raise ValueError(f"ambiguous positional argument for {name}: {token}")
+        fields.add(argument)
+        positionals.append({
+            "name": argument, "placeholder": placeholder,
+            "required": not optional, "variadic": bool(variadic),
+        })
+
     return {
         "name": name,
+        "tool": "proton_" + name.replace("-", "_").replace(" ", "_"),
         "summary": summary.replace(r"\|", "|"),
         "usage": synopsis[1],
+        "positionals": positionals,
         "options": flags,
     }
 
@@ -65,6 +93,9 @@ def main():
     if len({row[0] for row in rows}) != len(rows):
         raise ValueError("duplicate command in upstream index")
     entries = [read_command(index, *row) for row in sorted(rows)]
+    tools = {entry["tool"] for entry in entries}
+    if len(tools) != len(entries) or RESERVED_TOOLS & tools or any(len(tool) > 64 for tool in tools):
+        raise ValueError("duplicate, reserved or overly long MCP tool name")
     encoded = [json.dumps(entry, ensure_ascii=False, separators=(",", ":")) for entry in entries]
     args.output.write_text("[\n  " + ",\n  ".join(encoded) + "\n]\n")
 

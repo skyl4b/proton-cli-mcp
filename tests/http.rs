@@ -214,28 +214,33 @@ fn both_protocol_eras_share_proton_policy_over_http() {
         &list,
     );
     assert_eq!(status, 200);
-    assert_eq!(
-        parse_response(&response)["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+    let listing = parse_response(&response);
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "proton_version"));
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["name"] == "proton_pass_items_get")
     );
-    let call = |command| {
-        json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{"_meta":meta,"name":"proton_run", "arguments":{"command":command}}}).to_string()
+    let call = |name| {
+        json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{"_meta":meta,"name":name, "arguments":{}}}).to_string()
     };
-    let call_headers = format!("{modern}Mcp-Method: tools/call\r\nMcp-Name: proton_run\r\n");
-    let (status, response) = server.request("POST", &host, &call_headers, &call("pass items get"));
-    assert_eq!(status, 200);
-    assert_eq!(parse_response(&response)["result"]["isError"], true);
-    let (status, response) = server.request("POST", &host, &call_headers, &call("version"));
+    let version_headers = format!("{modern}Mcp-Method: tools/call\r\nMcp-Name: proton_version\r\n");
+    let pass_headers =
+        format!("{modern}Mcp-Method: tools/call\r\nMcp-Name: proton_pass_items_get\r\n");
+    let (status, response) =
+        server.request("POST", &host, &pass_headers, &call("proton_pass_items_get"));
+    assert_eq!(status, 400);
+    assert_eq!(parse_response(&response)["error"]["code"], -32602);
+    let (status, response) =
+        server.request("POST", &host, &version_headers, &call("proton_version"));
     assert_eq!(status, 200);
     assert_eq!(
         parse_response(&response)["result"]["structuredContent"]["data"]["fake"],
         true
     );
 
-    let slow = json!({"jsonrpc":"2.0", "id":5, "method":"tools/call", "params":{"name":"proton_run", "arguments":{"command":"contacts list","options":{"keyword":"slow"}}}}).to_string();
+    let slow = json!({"jsonrpc":"2.0", "id":5, "method":"tools/call", "params":{"name":"proton_contacts_list", "arguments":{"keyword":"slow"}}}).to_string();
     let socket = server.send("POST", &host, &auth, &slow);
     let until = std::time::Instant::now() + Duration::from_millis(750);
     while !server.home.join("running").exists() {
@@ -243,11 +248,11 @@ fn both_protocol_eras_share_proton_policy_over_http() {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(socket);
-    let (_, response) = server.request("POST", &host, &call_headers, &call("version"));
+    let (_, response) = server.request("POST", &host, &version_headers, &call("proton_version"));
     assert!(response.contains("already running"));
     // Let the bounded child complete cleanup before dropping the test listener.
     std::thread::sleep(Duration::from_secs(1));
-    let (_, response) = server.request("POST", &host, &call_headers, &call("version"));
+    let (_, response) = server.request("POST", &host, &version_headers, &call("proton_version"));
     assert_eq!(
         parse_response(&response)["result"]["structuredContent"]["data"]["fake"],
         true

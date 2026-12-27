@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -8,16 +7,17 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use crate::catalog::{self, Access, FlagType, Policy};
+use crate::catalog::{Access, Entry, FlagType, Policy};
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_ARG: usize = 64 * 1024;
-const MAX_VALUES: usize = 64;
+pub const MAX_VALUES: usize = 64;
 
 pub struct Settings {
     pub policy: Policy,
@@ -110,22 +110,6 @@ impl Format {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Run {
-    command: String,
-    #[serde(default)]
-    positionals: Vec<String>,
-    #[serde(default)]
-    options: BTreeMap<String, Value>,
-    #[serde(default)]
-    format: Format,
-    #[serde(default)]
-    dry_run: bool,
-    stdin: Option<String>,
-    stdin_base64: Option<String>,
-}
-
 pub struct Invocation {
     _permit: OwnedSemaphorePermit,
     command: Command,
@@ -136,31 +120,32 @@ pub struct Invocation {
 }
 
 impl Settings {
-    pub fn prepare(&self, run: Run) -> Result<Invocation, &'static str> {
-        let entry =
-            catalog::entry(&run.command).ok_or("Unknown Proton command. Use proton_catalog.")?;
+    pub fn prepare(
+        &self,
+        entry: &Entry,
+        mut arguments: Map<String, Value>,
+    ) -> Result<Invocation, &'static str> {
         let access = self.policy.access(entry);
-        match access {
-            Access::TerminalOnly => {
-                return Err("This Proton command is available in the terminal.");
-            }
-            Access::OptInRequired => {
-                return Err("This Proton command requires operator opt-in via PROTON_MCP_ALLOW.");
-            }
-            _ => {}
+        if !access.enabled() {
+            return Err("This Proton command is disabled by the launch policy.");
         }
+        if arguments.len() > MAX_VALUES {
+            return Err("Too many tool arguments.");
+        }
+        let format = take_argument::<Format>(&mut arguments, "output_format")?.unwrap_or_default();
+        let dry_run = take_argument::<bool>(&mut arguments, "dry_run")?;
+        let stdin = take_argument::<String>(&mut arguments, "stdin")?;
+        let stdin_base64 = take_argument::<String>(&mut arguments, "stdin_base64")?;
         if access != Access::Allowed
-            && (run.dry_run || run.stdin.is_some() || run.stdin_base64.is_some())
+            && (dry_run.is_some() || stdin.is_some() || stdin_base64.is_some())
         {
             return Err("Standard input and dry runs require exact-command operator opt-in.");
         }
-        if run.dry_run && matches!(run.format, Format::Text) {
+        let dry_run = dry_run.unwrap_or_default();
+        if dry_run && matches!(format, Format::Text) {
             return Err("Use JSON or YAML format for dry-run output.");
         }
-        if run.positionals.len() > MAX_VALUES || run.options.len() > MAX_VALUES {
-            return Err("Too many positional arguments or options.");
-        }
-        let stdin = match (run.stdin, run.stdin_base64) {
+        let stdin = match (stdin, stdin_base64) {
             (Some(_), Some(_)) => return Err("Set only one of stdin and stdin_base64."),
             (Some(text), None) => Some(text.into_bytes()),
             (None, Some(encoded)) => Some(
@@ -171,30 +156,54 @@ impl Settings {
             (None, None) => None,
         };
 
+        let mut positionals = Vec::new();
+        for argument in &entry.positionals {
+            let values = if argument.variadic {
+                take_argument::<Vec<String>>(&mut arguments, &argument.name)?.unwrap_or_default()
+            } else {
+                take_argument::<String>(&mut arguments, &argument.name)?
+                    .into_iter()
+                    .collect()
+            };
+            if argument.required && values.is_empty() {
+                return Err(
+                    "A required positional argument is missing. Check the tool's input schema.",
+                );
+            }
+            if positionals.len() + values.len() > MAX_VALUES {
+                return Err("Too many positional arguments.");
+            }
+            positionals.extend(values);
+        }
+
         let mut argv = vec![
             format!("--profile={}", self.profile),
-            format!("--output={}", run.format.name()),
+            format!("--output={}", format.name()),
             "--no-input".into(),
             "--no-color".into(),
             "--no-log".into(),
             "--full-ids".into(),
             "--quiet".into(),
         ];
-        if run.dry_run {
+        if dry_run {
             argv.push("--dry-run".into());
         } else if self.policy.approved(entry) {
             argv.push("--yes".into());
         }
         argv.extend(entry.name.split(' ').map(str::to_owned));
-        for (name, value) in run.options {
-            let kind = self.policy.option(entry, &name).ok_or(
-                "An option is unknown or disabled. Check proton_describe for this command.",
-            )?;
+        for (field, value) in arguments {
+            const UNKNOWN_OPTION: &str =
+                "An argument is unknown or disabled. Check the tool's input schema.";
+            if field.contains('-') {
+                return Err(UNKNOWN_OPTION);
+            }
+            let name = field.replace('_', "-");
+            let kind = self.policy.option(entry, &name).ok_or(UNKNOWN_OPTION)?;
             push_option(&mut argv, &name, kind, &value)?;
         }
-        if !run.positionals.is_empty() {
+        if !positionals.is_empty() {
             argv.push("--".into());
-            argv.extend(run.positionals);
+            argv.extend(positionals);
         }
         if argv
             .iter()
@@ -247,11 +256,22 @@ impl Settings {
             _permit: permit,
             command,
             stdin,
-            format: run.format,
+            format,
             timeout: self.timeout,
             stopping: self.stopping.subscribe(),
         })
     }
+}
+
+fn take_argument<T: DeserializeOwned>(
+    arguments: &mut Map<String, Value>,
+    name: &str,
+) -> Result<Option<T>, &'static str> {
+    arguments
+        .remove(name)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| "A tool argument has the wrong type. Check the tool's input schema.")
 }
 
 fn push_option(

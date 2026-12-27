@@ -59,9 +59,25 @@ const TERMINAL_ONLY: &[&str] = &[
 #[derive(Deserialize)]
 pub struct Entry {
     pub name: String,
+    pub tool: String,
     pub summary: String,
     pub usage: String,
+    pub positionals: Vec<Positional>,
     pub options: BTreeMap<String, Flag>,
+}
+
+impl Entry {
+    pub fn is_reviewed_read(&self) -> bool {
+        DEFAULT_READS.contains(&self.name.as_str())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Positional {
+    pub name: String,
+    pub placeholder: String,
+    pub required: bool,
+    pub variadic: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -138,7 +154,7 @@ impl Policy {
             Access::TerminalOnly
         } else if self.allowed.contains(&entry.name) {
             Access::Allowed
-        } else if self.default_reads && DEFAULT_READS.contains(&entry.name.as_str()) {
+        } else if self.default_reads && entry.is_reviewed_read() {
             Access::DefaultRead
         } else {
             Access::OptInRequired
@@ -149,10 +165,14 @@ impl Policy {
         self.approved.contains(&entry.name)
     }
 
-    pub fn can_only_read(&self) -> bool {
-        self.allowed
+    pub fn enabled_entries(&self) -> impl Iterator<Item = &'static Entry> + '_ {
+        ENTRIES.iter().filter(|entry| self.access(entry).enabled())
+    }
+
+    pub fn enabled_tool(&self, name: &str) -> Option<&'static Entry> {
+        ENTRIES
             .iter()
-            .all(|name| DEFAULT_READS.contains(&name.as_str()))
+            .find(|entry| entry.tool == name && self.access(entry).enabled())
     }
 
     pub fn option(&self, entry: &Entry, flag: &str) -> Option<FlagType> {
@@ -161,8 +181,10 @@ impl Policy {
         {
             return None;
         }
+        if GLOBAL_OPTIONS.iter().any(|(name, _)| flag == *name) {
+            return Some(FlagType::String);
+        }
         match flag {
-            "zone" | "upload-limit" | "download-limit" => Some(FlagType::String),
             // Never let a request change server policy, profile, endpoint, or diagnostics.
             "api-url" | "config" | "confirm" | "dry-run" | "force-color" | "full-ids" | "help"
             | "log-level" | "no-color" | "no-input" | "no-log" | "output" | "profile" | "quiet"
@@ -189,11 +211,13 @@ impl Policy {
             .collect();
         json!({
             "command": entry.name,
+            "tool": entry.tool,
             "summary": entry.summary,
             "usage": entry.usage,
             "access": access,
+            "positionals": entry.positionals,
             "local_options": options,
-            "global_string_options": if access.enabled() { &GLOBAL_OPTIONS[..] } else { &[] },
+            "global_string_options": if access.enabled() { GLOBAL_OPTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>() } else { Vec::new() },
             "stdin_allowed": access == Access::Allowed,
             "upstream_confirmation_preapproved": self.approved(entry),
         })
@@ -232,6 +256,7 @@ impl Policy {
             if total >= query.offset && commands.len() < query.limit {
                 commands.push(json!({
                     "command": entry.name,
+                    "tool": entry.tool,
                     "summary": entry.summary,
                     "access": access,
                 }));
@@ -248,7 +273,20 @@ impl Policy {
     }
 }
 
-const GLOBAL_OPTIONS: [&str; 3] = ["zone", "upload-limit", "download-limit"];
+pub const GLOBAL_OPTIONS: [(&str, &str); 3] = [
+    (
+        "zone",
+        "IANA time zone for interpreting and displaying dates and times.",
+    ),
+    (
+        "upload-limit",
+        "Upload rate limit, for example 5MB/s or none.",
+    ),
+    (
+        "download-limit",
+        "Download rate limit, for example 20MB/s or none.",
+    ),
+];
 
 fn names(list: &str, error: &'static str) -> Result<BTreeSet<String>, &'static str> {
     list.split(',')
