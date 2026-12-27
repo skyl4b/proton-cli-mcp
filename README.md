@@ -1,25 +1,25 @@
-# proton-cli-mcp
+# Proton CLI MCP
 
-A local Rust MCP server for [Proton CLI](https://github.com/roman-16/proton-cli). It wraps Proton Mail, Drive, Calendar, Pass, Meet, Contacts, account management, and the local index over stdio or Streamable HTTP. The Nix package includes the pinned Proton CLI executable and uses its existing local session.
+A local Rust MCP server for [Proton CLI](https://github.com/roman-16/proton-cli). It wraps Proton Mail, Drive, Calendar, Pass, Meet, Contacts, account management, and the local index over stdio or Streamable HTTP.
 
-## Build and sign in
+## Sign in and run
 
-Install Nix and enable the `nix-command` and `flakes` experimental features. Run these commands from this directory.
+The build system is based on [Nix](https://github.com/nixos/nix). Enable the `nix-command` and `flakes` experimental features, then run the sign-in command from this checkout.
 
 ```sh
-nix build path:.
 nix run 'path:.#proton' -- account login
 ```
 
 Sign in at the Proton CLI prompt. For a named profile, pass `--profile=work` before `account login` and set `PROTON_MCP_PROFILE` to `work` in the MCP client. Use the same OS user and XDG directories for login and the server.
 
-Add the built binary as a stdio server in your MCP client. In a client that uses `mcpServers` JSON, replace the path with the absolute path to this checkout.
+Add a stdio server that launches through `nix run`. In a client that uses `mcpServers` JSON, replace the path in `args` with the absolute path to this checkout, retaining the `path:` prefix.
 
 ```json
 {
   "mcpServers": {
     "proton": {
-      "command": "/absolute/path/to/proton-cli-mcp/result/bin/proton-cli-mcp",
+      "command": "nix",
+      "args": ["run", "path:/absolute/path/to/proton-cli-mcp", "--", "--stdio"],
       "env": { "PROTON_MCP_PROFILE": "default" }
     }
   }
@@ -33,7 +33,7 @@ Start the HTTP listener from the same account that signed into Proton CLI. Set `
 ```sh
 export PROTON_MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
 PROTON_MCP_DEFAULT_READS=0 PROTON_MCP_ALLOW='mail messages list, version' \
-  ./result/bin/proton-cli-mcp --http
+  nix run path:. -- --http
 ```
 
 The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback socket address after `--http`. The listener requires `Authorization: Bearer <token>` and validates `Host` and any `Origin` header against the configured loopback address. It returns JSON over Streamable HTTP and supports MCP `2026-07-28` discovery and legacy initialization through `2025-11-25`. HTTP calls run to completion or the server timeout if the client disconnects.
@@ -43,8 +43,8 @@ The endpoint is `http://127.0.0.1:8750/mcp`. You can pass a different loopback s
 On Linux, build the archive and load it with Podman or Docker. The image includes the server, Proton CLI, CA certificates, and timezone data. It runs as UID and GID `10001`.
 
 ```sh
-nix build 'path:.#container' --out-link result-container
-podman load -i result-container
+archive="$(nix build 'path:.#container' --no-link --print-out-paths)"
+podman load -i "$archive"
 ```
 
 Set `IMAGE` to the image reference printed by `podman load` and use the same value for the commands below.
