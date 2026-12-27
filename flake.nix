@@ -47,6 +47,7 @@
                 fileset = pkgs.lib.fileset.unions [
                   ./Cargo.toml
                   ./Cargo.lock
+                  ./LICENSE
                   ./data
                   ./src
                   ./tests
@@ -56,7 +57,13 @@
               PROTON_MCP_PACKAGED_BIN = "${proton}/bin/proton";
               PROTON_MCP_TEST_SHELL = pkgs.runtimeShell;
               PROTON_MCP_TEST_SLEEP = "${pkgs.coreutils}/bin/sleep";
-              meta.mainProgram = manifest.name;
+              postInstall = ''
+                install -Dm644 LICENSE data/LICENSE.proton-cli -t "$out/share/licenses/${manifest.name}"
+              '';
+              meta = {
+                mainProgram = manifest.name;
+                license = nixpkgs.lib.licenses.mit;
+              };
             }
             // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
               # The HTTP tests open an ephemeral loopback socket.

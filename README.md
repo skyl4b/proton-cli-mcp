@@ -137,4 +137,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 Run `nix flake check path:.` to build and test the package, regenerate the catalog against the pinned upstream source, and verify its version against the packaged Proton CLI. The flake targets x86-64 Linux, ARM64 Linux, and Apple Silicon macOS. The server version and container image tag come from `Cargo.toml`.
 
-To regenerate the catalog, check out the Proton CLI revision pinned by the flake and run `python3 scripts/generate_catalog.py /path/to/proton-cli data/commands.json`. When upgrading the pin, review the default reads and terminal-only entries against the updated commands. The generated catalog includes [upstream MIT-licensed metadata](data/LICENSE.proton-cli).
+To regenerate the catalog, check out the Proton CLI revision pinned by the flake and run `python3 scripts/generate_catalog.py /path/to/proton-cli data/commands.json`. When upgrading the pin, review the default reads and terminal-only entries against the updated commands.
+
+## License
+
+This project uses the [MIT License](LICENSE). The generated catalog carries the [upstream MIT notice](data/LICENSE.proton-cli).
