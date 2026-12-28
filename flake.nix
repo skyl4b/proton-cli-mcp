@@ -2,7 +2,7 @@
   description = "Stdio and Streamable HTTP MCP server for Proton CLI";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     proton-cli = {
       # The upstream packaging revision pins the release archives.
       url = "github:roman-16/proton-cli/7ccd77fa4ade7a74b902f1fb3a1f6b769e1d64b4";

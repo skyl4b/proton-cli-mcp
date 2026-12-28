@@ -1,0 +1,123 @@
+name: Update Proton CLI
+
+on:
+  schedule:
+    - cron: "23 7 * * 2" # Tuesday, after Dependabot's Monday update window.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-proton-cli
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      revision: ${{ steps.discover.outputs.revision }}
+      version: ${{ steps.discover.outputs.version }}
+      branch: ${{ steps.discover.outputs.branch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Look for a newer published packaging revision
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          update=$(python3 scripts/update_proton.py)
+          if [[ "$update" == null ]]; then
+            exit 0
+          fi
+          revision=$(jq -er .revision <<< "$update")
+          version=$(jq -er .version <<< "$update")
+          branch="automation/proton-cli/$revision"
+          previous=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" \
+            --head "$branch" --state all --json url --jq '.[0].url // empty')
+          if [[ -n "$previous" ]]; then
+            printf 'This packaging revision already has a PR. %s\n' "$previous"
+            exit 0
+          fi
+          {
+            printf 'revision=%s\n' "$revision"
+            printf 'version=%s\n' "$version"
+            printf 'branch=%s\n' "$branch"
+          } >> "$GITHUB_OUTPUT"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        if: steps.discover.outputs.revision != ''
+      - name: Refresh and verify the dependency
+        if: steps.discover.outputs.revision != ''
+        env:
+          REVISION: ${{ steps.discover.outputs.revision }}
+          VERSION: ${{ steps.discover.outputs.version }}
+        run: |
+          python3 scripts/update_proton.py --apply "$REVISION"
+          jq -e --arg version "$VERSION" '.upstream_version == $version' data/commands.json >/dev/null
+          nix flake check --no-update-lock-file .
+          nix build --no-link --no-update-lock-file .#container
+          git diff --check -- flake.nix flake.lock data/commands.json
+          git diff --no-ext-diff -- flake.nix flake.lock data/commands.json > "$RUNNER_TEMP/proton-cli.patch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.discover.outputs.revision != ''
+        with:
+          name: proton-cli-update
+          path: ${{ runner.temp }}/proton-cli.patch
+          retention-days: 1
+          if-no-files-found: error
+
+  open-pr:
+    needs: prepare
+    if: needs.prepare.outputs.revision != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: proton-cli-update
+          path: ${{ runner.temp }}/proton-cli-update
+      - name: Open the update pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          previous=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" \
+            --head "$BRANCH" --state all --json url --jq '.[0].url // empty')
+          if [[ -n "$previous" ]]; then
+            exit 0
+          fi
+          git apply --index --include=flake.nix --include=flake.lock --include=data/commands.json \
+            "$RUNNER_TEMP/proton-cli-update/proton-cli.patch"
+          git diff --cached --check
+          ref="refs/heads/$BRANCH"
+          if git ls-remote --exit-code origin "$ref" >/dev/null; then
+            # Reuse a branch if a prior run pushed it before PR creation failed.
+            git fetch --no-tags origin "$ref"
+            git diff --exit-code FETCH_HEAD --
+          else
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Update Proton CLI to $VERSION"
+            git push origin "HEAD:$ref"
+          fi
+          cat > "$RUNNER_TEMP/proton-cli-pr.md" <<EOF
+          Update the Proton CLI pin and lockfile to the [upstream packaging commit](https://github.com/roman-16/proton-cli/commit/$REVISION) for [v$VERSION](https://github.com/roman-16/proton-cli/releases/tag/v$VERSION). The command catalog was regenerated from the same revision.
+
+          The Nix package and catalog checks passed, and the container built successfully. Review the generated tool changes against the default reads and terminal-only commands before merging.
+          EOF
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$BRANCH" \
+            --title "Update Proton CLI to $VERSION" --body-file "$RUNNER_TEMP/proton-cli-pr.md"

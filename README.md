@@ -153,7 +153,13 @@ cargo clippy --locked --all-targets -- -D warnings
 
 Run `nix flake check path:.` to build and test the package, regenerate the catalog against the pinned upstream source, and verify its version against the packaged Proton CLI. The flake targets x86-64 Linux, ARM64 Linux, and Apple Silicon macOS. The server version and container image tag come from `Cargo.toml`.
 
-To regenerate the catalog, check out the Proton CLI revision pinned by the flake and run `python3 scripts/generate_catalog.py /path/to/proton-cli data/commands.json`. When upgrading the pin, review the default reads and terminal-only entries against the updated commands.
+### Dependency updates
+
+Dependabot opens weekly pull requests for Cargo dependencies, GitHub Actions, and the `nixpkgs` revision in `flake.lock`. Pull request checks run `nix flake check` and build the container.
+
+The [Proton CLI update workflow](.github/workflows/update-proton-cli.yml) opens a PR when a newer packaging commit matches the latest published release. It updates the pin and lockfile, regenerates the catalog from that revision, and runs the Nix checks and container build. You can also run it from the Actions tab. Review the default reads and terminal-only entries against the updated commands before merging.
+
+To activate PR creation, enable **Allow GitHub Actions to create and approve pull requests** in **Settings → Actions → General**. The updater opens review PRs with the repository token. GitHub may ask a maintainer to approve the separate pull request checks before they run. [GitHub Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#preventing-github-actions-from-creating-or-approving-pull-requests)
 
 ## Release
 
