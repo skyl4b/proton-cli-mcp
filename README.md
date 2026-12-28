@@ -155,7 +155,7 @@ Run `nix flake check path:.` to build and test the package, regenerate the catal
 
 ### Dependency updates
 
-Dependabot opens weekly pull requests for Cargo dependencies, GitHub Actions, and the `nixpkgs` revision in `flake.lock`. Pull request checks run `nix flake check` and build the container.
+Dependabot groups weekly Cargo, GitHub Actions, and `nixpkgs` version updates in one pull request. Pull request checks run `nix flake check` and build the container.
 
 The [Proton CLI update workflow](.github/workflows/update-proton-cli.yml) opens a PR when a newer packaging commit matches the latest published release. It updates the pin and lockfile, regenerates the catalog from that revision, and runs the Nix checks and container build. You can also run it from the Actions tab. Review the default reads and terminal-only entries against the updated commands before merging.
 
