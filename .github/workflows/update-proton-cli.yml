@@ -51,7 +51,7 @@ jobs:
             printf 'version=%s\n' "$version"
             printf 'branch=%s\n' "$branch"
           } >> "$GITHUB_OUTPUT"
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         if: steps.discover.outputs.revision != ''
       - name: Refresh and verify the dependency
         if: steps.discover.outputs.revision != ''
