@@ -1,5 +1,5 @@
 {
-  "upstream_version": "5.10.1",
+  "upstream_version": "5.11.0",
   "commands": [
     {"name":"account breaches disable","tool":"proton_account_breaches_disable","summary":"Turn Dark Web Monitoring off","usage":"proton account breaches disable","positionals":[],"options":{"emails":{"type":"bool","description":"Only the emails it sends"}}},
     {"name":"account breaches enable","tool":"proton_account_breaches_enable","summary":"Turn Dark Web Monitoring on","usage":"proton account breaches enable","positionals":[],"options":{"emails":{"type":"bool","description":"Also the emails it sends"}}},

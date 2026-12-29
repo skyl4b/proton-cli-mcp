@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     proton-cli = {
       # The upstream packaging revision pins the release archives.
-      url = "github:roman-16/proton-cli/7ccd77fa4ade7a74b902f1fb3a1f6b769e1d64b4";
+      url = "github:roman-16/proton-cli/ff5b43e67a7f118ba896fa685bc5917fc7a2ffd1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
