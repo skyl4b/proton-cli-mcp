@@ -23,17 +23,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797850310,
-        "narHash": "sha256-h09Yav1ocD4+o6DkWePC7xdYwYAX2qtirahmj54BozE=",
+        "lastModified": 1798480032,
+        "narHash": "sha256-Eqpid/lF4u90kWcTNccXLNQlC9Z3zt9oxPDoxbbKoMw=",
         "owner": "roman-16",
         "repo": "proton-cli",
-        "rev": "7ccd77fa4ade7a74b902f1fb3a1f6b769e1d64b4",
+        "rev": "ff5b43e67a7f118ba896fa685bc5917fc7a2ffd1",
         "type": "github"
       },
       "original": {
         "owner": "roman-16",
         "repo": "proton-cli",
-        "rev": "7ccd77fa4ade7a74b902f1fb3a1f6b769e1d64b4",
+        "rev": "ff5b43e67a7f118ba896fa685bc5917fc7a2ffd1",
         "type": "github"
       }
     },
